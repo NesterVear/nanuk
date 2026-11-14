@@ -190,7 +190,7 @@ así que todo queda anotado en tu capa igual.
   | `packages/dev.txt`    | neovim, docker, python/php/node/lua, mise, rustup (BD: en Docker) | siempre (pacman) |
   | `packages/3dprint.txt`| FreeCAD                                            | siempre (pacman)      |
   | `packages/virt.txt`   | libvirt, qemu, virt-manager, OVMF, swtpm           | siempre (pacman)      |
-  | `packages/security.txt` | KeePassXC, tor, Tor Browser (launcher)           | siempre (pacman)      |
+  | `packages/security.txt` | Bitwarden, tor, Tor Browser (launcher)           | siempre (pacman)      |
   | `packages/aur.txt`    | Brave Origin, VS Code, fuente del wordmark         | siempre (yay, no crítico) |
   | `packages/flatpak.txt`| OrcaSlicer                                         | siempre (flathub, no crítico) |
   | `packages/extras.txt` | apps personales (R, MariaDB nativa, GIMP…) | solo con `NANUK_EXTRAS=1` |
@@ -223,7 +223,7 @@ recolocarlo a mano:
 | Tipo | Ejemplos | Cómo abre |
 |------|----------|-----------|
 | Diálogo | "¿Seguro?", Propiedades, polkit, calculadora | flotando, centrado, con su tamaño natural |
-| Mediana (60% x 65%) | btop, `nanuk menu`, nmtui, pavucontrol, KeePassXC, file-roller | flotando, centrada |
+| Mediana (60% x 65%) | btop, `nanuk menu`, nmtui, pavucontrol, Bitwarden, file-roller | flotando, centrada |
 | Grande (72% x 80%) | elegir o guardar archivos en cualquier app | flotando, centrada |
 | Navegador | Brave, Chromium y sus apps web | siempre en mosaico |
 | Resto | editores, terminal, Nautilus, VLC | en mosaico |
@@ -233,7 +233,7 @@ en cualquier idioma. Para meter una app tuya en una talla, en
 `user/hypr/windows.lua`:
 
 ```lua
-n.window("^(org.keepassxc.KeePassXC)$", { tag = "+float-md" })   -- mediana
+n.window("^(Bitwarden)$", { tag = "+float-md" })   -- mediana
 n.window("^(mi-app)$", { tag = "+float-lg" })                    -- grande
 n.window("^(gimp)$", { tag = "-dialog" })                        -- que no flote
 ```
@@ -271,7 +271,7 @@ del archivo en `/usr/share/applications/` sin la extensión). Nanuk ya oculta
 las de avahi ("Examinador de servidores SSH/VNC") y algunas herramientas de
 dependencias (`default/hidden-apps.txt`). Aplica con el paso 06.
 
-### Apps GTK y Qt (Nautilus, diálogos, VLC, KeePassXC…)
+### Apps GTK y Qt (Nautilus, diálogos, VLC, Bitwarden…)
 
 Negro absoluto y blanco, iconos **Nanuk** (monocromos simbólicos, generados en
 `~/.local/share/icons/Nanuk`), cursor Adwaita, radio 0. La selección en listas

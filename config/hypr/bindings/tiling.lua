@@ -48,7 +48,7 @@ n.bind("SUPER + O", "Fijar ventana flotante (visible en todos los workspaces)", 
 -- ── Estilo Windows: minimizar ───────────────────────────────────────
 -- Hyprland no tiene "minimizar", así que lo simulamos con un workspace
 -- especial llamado "minimized". SUPER+M se comporta como el atajo de
--- ocultar/mostrar de KeePass: con una ventana enfocada la oculta (sigue
+-- ocultar/mostrar de Bitwarden: con una ventana enfocada la oculta (sigue
 -- abierta y corriendo) y, pulsado otra vez, la vuelve a mostrar. Sirve para
 -- apps que no tienen bandeja (p. ej. Hillstone). SUPER+SHIFT+M queda para
 -- mostrar/ocultar el cajón a secas, con lo que haya dentro.

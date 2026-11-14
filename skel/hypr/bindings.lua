@@ -5,7 +5,7 @@
 -- Ejemplos reales:
 -- n.bind("SUPER + SHIFT + O", "Obsidian", n.launch("obsidian"))
 -- n.bind("SUPER + SHIFT + O", "Obsidian", n.launch("obsidian"))
--- n.bind("SUPER + SHIFT + K", "KeePassXC", n.launch("keepassxc"))
+-- n.bind("SUPER + SHIFT + K", "Bitwarden", n.launch("bitwarden"))
 -- n.bind("SUPER + SHIFT + G", "Modo fantasma", "~/.local/bin/ghost")
 
 -- Web apps en ventana propia (Brave/Chromium con --app=URL):

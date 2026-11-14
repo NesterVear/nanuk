@@ -23,7 +23,7 @@ window, .background       { background-color: #000000; color: #ffffff; }
 headerbar, .titlebar      { background-color: #000000; box-shadow: inset 0 -1px #1a1a1a; }
 .sidebar, placessidebar   { background-color: #000000; }
 entry, textview, .view    { background-color: #000000; }
-popover > contents, menu  { background-color: #0a0a0a; border: 1px solid #1a1a1a; }
+popover > contents, menu  { background-color: #0a0a0a; color: #ffffff; border: 1px solid #1a1a1a; }
 
 /* Listas y rejillas (Nautilus, diálogos): la selección es SOLO un contorno de
  * hielo, sin relleno ni caja de fondo (un fondo negro tapaba la miniatura y
@@ -35,6 +35,11 @@ columnview > listview > row:selected           { background-color: transparent; 
  * cada columna por separado: con el contorno completo saldrían rayas entre
  * columnas, así que solo lleva las líneas de arriba y abajo. */
 treeview.view:selected                         { box-shadow: inset 0 1px #9fd8ff, inset 0 -1px #9fd8ff; }
+/* Menús: texto blanco normal; el elemento bajo el cursor o seleccionado se
+ * marca con el acento hielo y texto negro, no con una caja negra ilegible. */
+menuitem, modelbutton                           { color: #ffffff; }
+menuitem:hover, menuitem:selected,
+modelbutton:hover, modelbutton:selected         { background-color: #9fd8ff; background-image: none; color: #000000; }
 separator                                      { background-color: #1a1a1a; min-height: 1px; }
 button, entry, popover, menu, .card, window, dialog, tooltip, headerbar,
 list, listview > row, gridview > child, notebook > header > tabs > tab { border-radius: 0; }

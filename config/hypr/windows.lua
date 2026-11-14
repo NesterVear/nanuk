@@ -73,7 +73,7 @@ n.window({ tag = "dialog" }, { float = true, center = true })
 
 -- "float-md" (60% x 65%): utilidades y ajustes que se consultan y se cierran.
 --    nanuk.tui = btop, nanuk menu, nmtui y bluetoothctl (ver n.apps.tui).
-n.window("^(nanuk\\.tui|org\\.pulseaudio\\.pavucontrol|pavucontrol|blueman-manager|nm-connection-editor|org\\.keepassxc\\.KeePassXC|org\\.gnome\\.FileRoller|file-roller|imv|org\\.gnome\\.NautilusPreviewer|torbrowser-launcher|com\\.github\\.wwmm\\.easyeffects)$", { tag = "+float-md" })
+n.window("^(nanuk\\.tui|org\\.pulseaudio\\.pavucontrol|pavucontrol|blueman-manager|nm-connection-editor|Bitwarden|org\\.gnome\\.FileRoller|file-roller|imv|org\\.gnome\\.NautilusPreviewer|torbrowser-launcher|com\\.github\\.wwmm\\.easyeffects)$", { tag = "+float-md" })
 n.window({ tag = "float-md" }, { float = true, center = true, size = { "(monitor_w*0.6)", "(monitor_h*0.65)" } })
 
 -- "float-lg" (72% x 80%): elegir o guardar archivos, donde se necesita ver
