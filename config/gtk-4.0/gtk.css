@@ -39,8 +39,13 @@ modelbutton:hover, modelbutton:selected         { background-color: #9fd8ff; bac
 separator                                      { background-color: #1a1a1a; min-height: 1px; }
 button, entry, popover, menu, .card, window, dialog, tooltip, headerbar,
 list, listview > row, gridview > child, notebook > header > tabs > tab { border-radius: 0; }
-button                                         { background-image: none; background-color: #0a0a0a; border: 1px solid #1a1a1a; color: #ffffff; }
-button:hover                                   { border-color: #9fd8ff; }
+/* Botones planos: la caja #0a0a0a + borde #1a1a1a en TODOS los botones era lo
+ * que hacía que Nautilus y el resto de apps GTK se vieran como "cuadros negros
+ * artificiales". Ahora son planos y solo se iluminan al pasar o pulsar. */
+button                                         { background-image: none; background-color: transparent; border: 1px solid transparent; color: #ffffff; box-shadow: none; }
+button:hover                                   { background-color: #1a1a1a; }
+button:active                                  { background-color: #2a2a2a; }
 button.suggested-action                        { background-color: #9fd8ff; color: #000000; border-color: #9fd8ff; }
+button.suggested-action:hover                  { background-color: #c2e5ff; }
 entry:focus-within, entry:focus                { border-color: #9fd8ff; outline: none; box-shadow: none; }
 scrollbar slider                               { background-color: #2a2a2a; border-radius: 0; min-width: 6px; }
