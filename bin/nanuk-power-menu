@@ -26,6 +26,14 @@ close_windows() {
     [[ "$(hyprctl clients -j 2>/dev/null | jq 'length' 2>/dev/null)" == "0" ]] && break
     sleep 0.5
   done
+  # La ventana de Firefox desaparece antes de que el proceso termine de
+  # guardar la sesión: si systemctl poweroff llega en ese hueco, Firefox lo
+  # toma como cierre sucio y al día siguiente ofrece restaurar. Espera a que
+  # el proceso salga de verdad (máx. ~6 s).
+  for ((i = 0; i < 12; i++)); do
+    pgrep -x firefox >/dev/null 2>&1 || break
+    sleep 0.5
+  done
 }
 
 case "$choice" in
