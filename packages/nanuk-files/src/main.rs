@@ -51,6 +51,7 @@ struct AppConfig {
     height: i32,
     sort_key: SortKey,
     sort_desc: bool,
+    icon_size: i32,
 }
 
 impl Default for AppConfig {
@@ -58,11 +59,12 @@ impl Default for AppConfig {
         AppConfig {
             grid_mode: true,
             show_hidden: false,
-            sidebar_pos: 210,
+            sidebar_pos: 240,
             width: 890,
             height: 550,
             sort_key: SortKey::Name,
             sort_desc: false,
+            icon_size: 96,
         }
     }
 }
@@ -83,6 +85,7 @@ struct State {
     monitor: Option<(String, gio::FileMonitor)>,
     list_cancel: Option<gio::Cancellable>,
     nav_gen: u64,
+    icon_size: i32,
 }
 
 #[derive(Clone)]
@@ -354,6 +357,7 @@ entry selection { background-color: #9fd8ff; color: #000000; }
 .toolbar-box entry { border: 1px solid #1a1a1a; }
 .toolbar-box entry:focus-within { border-color: #9fd8ff; }
 .sidebar-label { font-size: 11pt; }
+.sidebar-row:hover { background-color: #141414; }
 .grid-caption, .list-caption { font-size: 11pt; }
 "#;
 
@@ -380,6 +384,14 @@ fn icon_button(icon: &str, size: i32, tooltip: &str) -> gtk::Button {
     b
 }
 
+fn set_button_icon(btn: &gtk::Button, icon_name: &str) {
+    if let Some(child) = btn.child() {
+        if let Some(img) = child.downcast_ref::<gtk::Image>() {
+            img.set_icon_name(Some(icon_name));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Ui {
     store: gio::ListStore,
@@ -389,11 +401,16 @@ struct Ui {
     path_label: gtk::Label,
     back: gtk::Button,
     fwd: gtk::Button,
+    stack: gtk::Stack,
+    list_view: gtk::ListView,
+    grid_view: gtk::GridView,
+    btn_view: gtk::Button,
 }
 
 #[derive(Clone)]
 struct Sidebar {
     list: gtk::ListBox,
+    split: adw::OverlaySplitView,
 }
 
 fn config_dir() -> PathBuf {
@@ -449,6 +466,11 @@ fn load_config() -> AppConfig {
                     }
                 }
                 "sort_desc" => cfg.sort_desc = v == "true",
+                "icon_size" => {
+                    if let Ok(n) = v.parse::<i32>() {
+                        cfg.icon_size = n.clamp(64, 160);
+                    }
+                }
                 _ => {}
             }
         }
@@ -456,17 +478,22 @@ fn load_config() -> AppConfig {
     cfg
 }
 
-fn save_config(state: &Rc<RefCell<State>>, split: &gtk::Paned, window: &adw::ApplicationWindow) {
+fn save_config(
+    state: &Rc<RefCell<State>>,
+    split: &adw::OverlaySplitView,
+    window: &adw::ApplicationWindow,
+) {
     let s = state.borrow();
     let body = format!(
-        "grid_mode={}\nshow_hidden={}\nsidebar_pos={}\nwidth={}\nheight={}\nsort_key={}\nsort_desc={}\n",
+        "grid_mode={}\nshow_hidden={}\nsidebar_pos={}\nwidth={}\nheight={}\nsort_key={}\nsort_desc={}\nicon_size={}\n",
         s.grid_mode,
         s.show_hidden,
-        split.position(),
+        (split.sidebar_width_fraction() * 890.0).round() as i32,
         window.width().max(400),
         window.height().max(300),
         s.sort_key.as_str(),
         s.sort_desc,
+        s.icon_size,
     );
     let path = config_path();
     if let Some(parent) = path.parent() {
@@ -614,6 +641,7 @@ fn build_ui(app: &adw::Application) {
         monitor: None,
         list_cancel: None,
         nav_gen: 0,
+        icon_size: cfg.icon_size,
     }));
 
     let window = adw::ApplicationWindow::builder()
@@ -624,10 +652,19 @@ fn build_ui(app: &adw::Application) {
         .build();
 
     let header = adw::HeaderBar::new();
-    let btn_back = icon_button("go-previous-symbolic", 20, "Atrás (Alt+Izquierda)");
-    let btn_fwd = icon_button("go-next-symbolic", 20, "Adelante (Alt+Derecha)");
-    let btn_up = icon_button("go-up-symbolic", 20, "Subir (Alt+Arriba)");
-    let btn_home = icon_button("go-home-symbolic", 20, "Inicio");
+    let btn_sidebar = gtk::ToggleButton::new();
+    btn_sidebar.set_child(Some(
+        &gtk::Image::builder()
+            .icon_name("sidebar-show-symbolic")
+            .pixel_size(22)
+            .build(),
+    ));
+    btn_sidebar.set_tooltip_text(Some("Mostrar/ocultar barra lateral"));
+    btn_sidebar.set_active(true);
+    let btn_back = icon_button("go-previous-symbolic", 22, "Atrás (Alt+Izquierda)");
+    let btn_fwd = icon_button("go-next-symbolic", 22, "Adelante (Alt+Derecha)");
+    let btn_up = icon_button("go-up-symbolic", 22, "Subir (Alt+Arriba)");
+    let btn_home = icon_button("go-home-symbolic", 22, "Inicio");
     let header_title = gtk::Label::new(Some("Nanuk Files"));
     header_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
     header_title.add_css_class("title");
@@ -662,45 +699,57 @@ fn build_ui(app: &adw::Application) {
         } else {
             "view-grid-symbolic"
         },
-        20,
+        22,
         "Alternar vista lista/cuadrícula",
     );
 
-    let menu = gio::Menu::new();
-    menu.append(Some("Carpeta nueva"), Some("win.mkdir"));
-    menu.append(Some("Archivo nuevo"), Some("win.touch"));
-    menu.append(Some("Abrir terminal aquí"), Some("win.terminal"));
-    menu.append(Some("Mostrar ocultos"), Some("win.toggle-hidden"));
-    menu.append(Some("Pegar"), Some("win.paste"));
-    menu.append(Some("Conectar a servidor…"), Some("win.connect-network"));
+    let options_menu = gio::Menu::new();
+    options_menu.append(Some("Carpeta nueva"), Some("win.mkdir"));
+    options_menu.append(Some("Archivo nuevo"), Some("win.touch"));
+    options_menu.append(Some("Abrir terminal aquí"), Some("win.terminal"));
+    options_menu.append(Some("Conectar a servidor…"), Some("win.connect-network"));
+    options_menu.append(Some("Pegar"), Some("win.paste"));
+    let opts_section = gio::Menu::new();
+    opts_section.append(Some("Mostrar archivos ocultos"), Some("win.toggle-hidden"));
+    opts_section.append(
+        Some("Alternar vista lista/cuadrícula"),
+        Some("win.toggle-view"),
+    );
+    let icons_menu = gio::Menu::new();
+    icons_menu.append(Some("Grandes (80 px)"), Some("win.icon-80"));
+    icons_menu.append(Some("Muy grandes (96 px)"), Some("win.icon-96"));
+    icons_menu.append(Some("Enormes (112 px)"), Some("win.icon-112"));
+    opts_section.append_submenu(Some("Tamaño de iconos"), &icons_menu);
     let sort_menu = gio::Menu::new();
     sort_menu.append(Some("Por nombre"), Some("win.sort-name"));
     sort_menu.append(Some("Por tamaño"), Some("win.sort-size"));
     sort_menu.append(Some("Por fecha"), Some("win.sort-modified"));
     sort_menu.append(Some("Invertir orden"), Some("win.sort-reverse"));
-    menu.append_submenu(Some("Ordenar"), &sort_menu);
-    let menu_img = gtk::Image::builder()
-        .icon_name("open-menu-symbolic")
-        .pixel_size(20)
+    opts_section.append_submenu(Some("Ordenar"), &sort_menu);
+    options_menu.append_section(None, &opts_section);
+    let options_img = gtk::Image::builder()
+        .icon_name("emblem-system-symbolic")
+        .pixel_size(22)
         .build();
-    let menu_btn = gtk::MenuButton::builder()
-        .menu_model(&menu)
-        .child(&menu_img)
-        .tooltip_text("Menú")
+    let options_btn = gtk::MenuButton::builder()
+        .menu_model(&options_menu)
+        .child(&options_img)
+        .tooltip_text("Opciones")
         .build();
 
+    header.pack_start(&btn_sidebar);
     header.pack_start(&btn_back);
     header.pack_start(&btn_fwd);
     header.pack_start(&btn_up);
     header.pack_start(&btn_home);
     header.set_title_widget(Some(&header_title));
-    header.pack_end(&menu_btn);
 
     let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     toolbar.add_css_class("toolbar-box");
     toolbar.append(&path_stack);
     toolbar.append(&search);
     toolbar.append(&btn_view);
+    toolbar.append(&options_btn);
 
     {
         let stack_c = path_stack.clone();
@@ -724,15 +773,16 @@ fn build_ui(app: &adw::Application) {
 
     let store = gio::ListStore::new::<FileItem>();
     let selection = gtk::MultiSelection::new(Some(store.clone()));
+    let list_icon_size = (cfg.icon_size / 2).max(28);
 
     let list_view =
         gtk::ListView::new(Some(selection.clone()), None::<gtk::SignalListItemFactory>);
-    list_view.set_factory(Some(&list_factory(selection.clone())));
+    list_view.set_factory(Some(&list_factory(selection.clone(), list_icon_size)));
     list_view.set_show_separators(true);
 
     let grid_view =
         gtk::GridView::new(Some(selection.clone()), None::<gtk::SignalListItemFactory>);
-    grid_view.set_factory(Some(&grid_factory(selection.clone())));
+    grid_view.set_factory(Some(&grid_factory(selection.clone(), cfg.icon_size)));
     grid_view.set_max_columns(8);
     grid_view.set_min_columns(2);
 
@@ -758,17 +808,51 @@ fn build_ui(app: &adw::Application) {
         .build();
 
     let sidebar_list = gtk::ListBox::new();
+    sidebar_list.add_css_class("navigation-sidebar");
     sidebar_list.set_selection_mode(gtk::SelectionMode::None);
-    let sidebar_sw = gtk::ScrolledWindow::builder().width_request(200).build();
+    let sidebar_sw = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .width_request(200)
+        .build();
     sidebar_sw.set_child(Some(&sidebar_list));
+
+    let split = adw::OverlaySplitView::new();
+    split.set_sidebar(Some(&sidebar_sw));
+    split.set_content(Some(&stack));
+    split.set_min_sidebar_width(200.0);
+    split.set_max_sidebar_width(340.0);
+    let frac = (cfg.sidebar_pos as f64 / 890.0).clamp(0.22, 0.36);
+    split.set_sidebar_width_fraction(frac);
+    split.set_show_sidebar(true);
+    split.set_enable_show_gesture(true);
+    split.set_enable_hide_gesture(true);
+
     let sidebar = Sidebar {
         list: sidebar_list,
+        split: split.clone(),
     };
 
-    let split = gtk::Paned::new(gtk::Orientation::Horizontal);
-    split.set_start_child(Some(&sidebar_sw));
-    split.set_end_child(Some(&stack));
-    split.set_position(cfg.sidebar_pos.max(150));
+    {
+        let split_c = split.clone();
+        btn_sidebar.connect_toggled(move |b| {
+            split_c.set_show_sidebar(b.is_active());
+        });
+    }
+    {
+        let btn_c = btn_sidebar.clone();
+        split.connect_show_sidebar_notify(move |s| {
+            let show = s.shows_sidebar();
+            if btn_c.is_active() != show {
+                btn_c.set_active(show);
+            }
+        });
+    }
+    if let Ok(cond) = adw::BreakpointCondition::parse("max-width: 720px") {
+        let bp = adw::Breakpoint::new(cond);
+        bp.add_setter(&split, "collapsed", Some(&true.to_value()));
+        bp.add_setter(&split, "show-sidebar", Some(&false.to_value()));
+        window.add_breakpoint(bp);
+    }
 
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.append(&header);
@@ -787,6 +871,10 @@ fn build_ui(app: &adw::Application) {
         path_label: path_label.clone(),
         back: btn_back.clone(),
         fwd: btn_fwd.clone(),
+        stack: stack.clone(),
+        list_view: list_view.clone(),
+        grid_view: grid_view.clone(),
+        btn_view: btn_view.clone(),
     };
 
     let refresh_holder: Rc<RefCell<Option<std::rc::Weak<dyn Fn()>>>> =
@@ -813,7 +901,7 @@ fn build_ui(app: &adw::Application) {
     };
 
     populate_sidebar(&sidebar, &state, &refresh, &window);
-    add_actions(&window, &state, &refresh, &sidebar, &save_cfg);
+    add_actions(&window, &state, &refresh, &sidebar, &save_cfg, &ui);
 
     attach_drop_target(&list_view, &state, &refresh, &window);
     attach_drop_target(&grid_view, &state, &refresh, &window);
@@ -890,22 +978,10 @@ fn build_ui(app: &adw::Application) {
     }
     {
         let st = state.clone();
-        let stack_c = stack.clone();
-        let btn_c = btn_view.clone();
+        let ui_c = ui.clone();
         let save = save_cfg.clone();
         btn_view.connect_clicked(move |_| {
-            let grid = {
-                let mut s = st.borrow_mut();
-                s.grid_mode = !s.grid_mode;
-                s.grid_mode
-            };
-            stack_c.set_visible_child_name(if grid { "grid" } else { "list" });
-            btn_c.set_icon_name(if grid {
-                "view-list-symbolic"
-            } else {
-                "view-grid-symbolic"
-            });
-            save();
+            toggle_view(&st, &ui_c, &save);
         });
     }
     {
@@ -932,6 +1008,7 @@ fn build_ui(app: &adw::Application) {
         let r = refresh.clone();
         let sel = selection.clone();
         let gesture = gtk::GestureClick::builder().button(3).build();
+        gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
         gesture.connect_pressed(move |g, _, x, y| {
             if let Some(w) = g.widget() {
                 show_context_menu(&w, &st, &win, &sel, &r, x, y);
@@ -945,6 +1022,7 @@ fn build_ui(app: &adw::Application) {
         let r = refresh.clone();
         let sel = selection.clone();
         let gesture = gtk::GestureClick::builder().button(3).build();
+        gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
         gesture.connect_pressed(move |g, _, x, y| {
             if let Some(w) = g.widget() {
                 show_context_menu(&w, &st, &win, &sel, &r, x, y);
@@ -1757,13 +1835,14 @@ fn add_sidebar_row(
     network_uri: Option<String>,
 ) {
     let row = gtk::ListBoxRow::new();
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-    b.set_margin_start(12);
-    b.set_margin_end(12);
-    b.set_margin_top(8);
-    b.set_margin_bottom(8);
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    b.add_css_class("sidebar-row");
+    b.set_margin_start(14);
+    b.set_margin_end(14);
+    b.set_margin_top(10);
+    b.set_margin_bottom(10);
     let icon = gtk::Image::from_icon_name(icon_name);
-    icon.set_pixel_size(24);
+    icon.set_pixel_size(28);
     b.append(&icon);
     let l = gtk::Label::new(Some(label));
     l.set_halign(gtk::Align::Start);
@@ -1777,12 +1856,17 @@ fn add_sidebar_row(
     let r = refresh.clone();
     let win_c = win.clone();
     let file_click = file.clone();
+    let sb_click = sidebar.clone();
     let gesture = gtk::GestureClick::builder().button(1).build();
     gesture.connect_released(move |_, _, _, _| {
         let st2 = st.clone();
         let r2 = r.clone();
+        let sb2 = sb_click.clone();
         open_location(file_click.clone(), &win_c, move |f| {
             navigate_to(&st2, f);
+            if sb2.split.is_collapsed() {
+                sb2.split.set_show_sidebar(false);
+            }
             r2();
         });
     });
@@ -1815,12 +1899,17 @@ fn add_sidebar_row(
                 let st_o = st.clone();
                 let r_o = r.clone();
                 let win_o = win_c.clone();
+                let sb_o = sb.clone();
                 open_b.connect_clicked(move |_| {
                     pop_c.popdown();
                     let st2 = st_o.clone();
                     let r2 = r_o.clone();
+                    let sb2 = sb_o.clone();
                     open_location(file_o.clone(), &win_o, move |f| {
                         navigate_to(&st2, f);
+                        if sb2.split.is_collapsed() {
+                            sb2.split.set_show_sidebar(false);
+                        }
                         r2();
                     });
                 });
@@ -2142,7 +2231,7 @@ fn prompt_connect_network(
     dlg.show();
 }
 
-fn list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
+fn list_factory(selection: gtk::MultiSelection, icon_size: i32) -> gtk::SignalListItemFactory {
     let f = gtk::SignalListItemFactory::new();
     f.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
@@ -2152,7 +2241,7 @@ fn list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
         row.set_margin_top(4);
         row.set_margin_bottom(4);
         let icon = gtk::Image::new();
-        icon.set_pixel_size(40);
+        icon.set_pixel_size(icon_size);
         let name = gtk::Label::new(None);
         name.set_halign(gtk::Align::Start);
         name.set_hexpand(true);
@@ -2228,7 +2317,7 @@ fn list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
     f
 }
 
-fn grid_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
+fn grid_factory(selection: gtk::MultiSelection, icon_size: i32) -> gtk::SignalListItemFactory {
     let f = gtk::SignalListItemFactory::new();
     f.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
@@ -2238,7 +2327,7 @@ fn grid_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
         b.set_margin_top(8);
         b.set_margin_bottom(8);
         let icon = gtk::Image::new();
-        icon.set_pixel_size(80);
+        icon.set_pixel_size(icon_size);
         let name = gtk::Label::new(None);
         name.set_wrap(true);
         name.set_max_width_chars(14);
@@ -2575,12 +2664,42 @@ fn perform_transfer(
     );
 }
 
+fn toggle_view(state: &Rc<RefCell<State>>, ui: &Ui, save: &Rc<dyn Fn()>) {
+    let grid = {
+        let mut s = state.borrow_mut();
+        s.grid_mode = !s.grid_mode;
+        s.grid_mode
+    };
+    ui.stack
+        .set_visible_child_name(if grid { "grid" } else { "list" });
+    set_button_icon(
+        &ui.btn_view,
+        if grid {
+            "view-list-symbolic"
+        } else {
+            "view-grid-symbolic"
+        },
+    );
+    save();
+}
+
+fn apply_icon_size(state: &Rc<RefCell<State>>, ui: &Ui) {
+    let size = state.borrow().icon_size;
+    ui.list_view.set_factory(Some(&list_factory(
+        ui.selection.clone(),
+        (size / 2).max(28),
+    )));
+    ui.grid_view
+        .set_factory(Some(&grid_factory(ui.selection.clone(), size)));
+}
+
 fn add_actions(
     window: &adw::ApplicationWindow,
     state: &Rc<RefCell<State>>,
     refresh: &Rc<dyn Fn()>,
     sidebar: &Sidebar,
     save_cfg: &Rc<dyn Fn()>,
+    ui: &Ui,
 ) {
     let mk = |name: &str| gio::SimpleAction::new(name, None);
 
@@ -2691,6 +2810,32 @@ fn add_actions(
         });
     }
     window.add_action(&a_rev);
+
+    let a_view = mk("toggle-view");
+    {
+        let st = state.clone();
+        let ui_c = ui.clone();
+        let save = save_cfg.clone();
+        a_view.connect_activate(move |_, _| toggle_view(&st, &ui_c, &save));
+    }
+    window.add_action(&a_view);
+
+    for (name, size) in [("icon-80", 80), ("icon-96", 96), ("icon-112", 112)] {
+        let a = mk(name);
+        {
+            let st = state.clone();
+            let ui_c = ui.clone();
+            let save = save_cfg.clone();
+            let r = refresh.clone();
+            a.connect_activate(move |_, _| {
+                st.borrow_mut().icon_size = size;
+                save();
+                apply_icon_size(&st, &ui_c);
+                r();
+            });
+        }
+        window.add_action(&a);
+    }
 }
 
 fn rename_selection(

@@ -5,7 +5,7 @@ edition = "2021"
 description = "Gestor de archivos de Nanuk OS: minimalista, rápido, con escalado gráfico a sudo"
 
 [dependencies]
-adw = { package = "libadwaita", version = "0.7", features = ["v1_2"] }
+adw = { package = "libadwaita", version = "0.7", features = ["v1_2", "v1_4"] }
 gtk = { package = "gtk4", version = "0.9", features = ["v4_8"] }
 anyhow = "1"
 chrono = "0.4"
