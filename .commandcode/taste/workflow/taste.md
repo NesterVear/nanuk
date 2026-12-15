@@ -9,4 +9,5 @@
 - Prefers to test changes locally on his own machine (following `main`) before promoting them by moving the `estable` tag. Confidence: 0.9
 - Wants updates to refresh shipped config so the installed copy never drifts from the repo (e.g., a renamed LazyVim plugin persisted on the machine after the repo was already fixed); prefers fixing the root cause (make `nanuk update` redeploy it) over patching only the installed file. Confidence: 0.65
 - Wants the update indicator to be driven only by new Nanuk repo versions (not system/AUR/flatpak updates), while the actual update run still refreshes the whole system (`-Syu`). Confidence: 0.7
+- Prefers granular updates: when he only changed a Nanuk module, `nanuk update` should be able to skip the full system refresh (`pacman -Syu`, AUR, flatpak) instead of always updating everything. Confidence: 0.75
 - Wants applications to exit gracefully/save their session before power-off or reboot (dislikes apps reporting an improper close, e.g., Firefox offering to restore the session). Confidence: 0.6

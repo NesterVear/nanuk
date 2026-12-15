@@ -18,11 +18,20 @@
 @define-color card_bg_color       #0a0a0a;
 @define-color dialog_bg_color     #000000;
 @define-color destructive_color   #d19a9a;
+@define-color theme_bg_color      #000000;
+@define-color theme_fg_color      #ffffff;
+@define-color theme_base_color    #000000;
+@define-color theme_text_color    #ffffff;
+@define-color borders             #1a1a1a;
+@define-color insensitive_bg_color #0a0a0a;
+@define-color insensitive_fg_color #707070;
 
 window, .background       { background-color: #000000; color: #ffffff; }
-headerbar, .titlebar      { background-color: #000000; box-shadow: inset 0 -1px #1a1a1a; }
+headerbar, .titlebar      { background-color: #000000; color: #ffffff; box-shadow: inset 0 -1px #1a1a1a; }
 .sidebar, placessidebar   { background-color: #000000; }
-entry, textview, .view    { background-color: #000000; }
+entry, textview, .view    { background-color: #000000; color: #ffffff; caret-color: #9fd8ff; }
+entry > text > placeholder, entry placeholder { color: #808080; }
+entry selection           { background-color: #9fd8ff; color: #000000; }
 popover > contents, menu  { background-color: #0a0a0a; color: #ffffff; border: 1px solid #1a1a1a; }
 
 /* Listas y rejillas (Nautilus, diálogos): la selección es SOLO un contorno de

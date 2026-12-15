@@ -12,6 +12,7 @@
 #   nanuk list                   muestra tu lista personal
 #   nanuk sync                   instala todo lo de tu lista (máquina nueva)
 #   nanuk update                 actualiza repo + sistema + AUR + flatpak + paquetes nuevos + dotfiles
+#   nanuk update --no-system     solo Nanuk: repo + redeploy de config y nanuk-files (sin pacman/AUR/flatpak)
 #   nanuk check [--json|--ask]   ¿hay versión nueva de Nanuk? (la rueda de la barra usa --json y --ask)
 #   nanuk webapp add|remove|list  apps web (Brave, ventana propia) con nombre + URL
 #   nanuk menu                   menú: buscar/quitar paquetes, tema, fondo, actualizar...
@@ -344,9 +345,18 @@ check_restart() {
 }
 
 cmd_update() {
+  local arg mode="full" no_pull=0
+  for arg in "$@"; do
+    case "$arg" in
+      --no-pull) no_pull=1 ;;
+      --no-system) mode="nanuk" ;;
+      *) die "opción desconocida de update: $arg (usa: nanuk update [--no-system])" ;;
+    esac
+  done
+
   # NANUK_UPDATE_REEXEC: seguro contra bucles. Pase lo que pase, el relanzado
   # tras el pull ocurre UNA sola vez.
-  if [[ "${1:-}" != --no-pull && -z "${NANUK_UPDATE_REEXEC:-}" ]]; then
+  if (( no_pull == 0 )) && [[ -z "${NANUK_UPDATE_REEXEC:-}" ]]; then
     say "actualizando el repositorio de Nanuk..."
     if [[ -n "$(git -C "$REPO" status --porcelain 2>/dev/null)" ]]; then
       # Cambios locales en la copia del sistema (~/.local/share/nanuk; tu capa
@@ -359,7 +369,9 @@ cmd_update() {
     update_repo
     # La versión nueva puede haber cambiado este mismo script: el resto lo hace
     # ella.
-    NANUK_UPDATE_REEXEC=1 exec bash "$REPO/bin/nanuk" update --no-pull
+    local -a reexec=(update --no-pull)
+    [[ "$mode" == nanuk ]] && reexec+=(--no-system)
+    NANUK_UPDATE_REEXEC=1 exec bash "$REPO/bin/nanuk" "${reexec[@]}"
   fi
 
   # Para saber al final qué se actualizó: hasta dónde llega hoy el log de
@@ -369,23 +381,27 @@ cmd_update() {
   log_start="$(wc -l < /var/log/pacman.log 2>/dev/null || echo 0)"
   [[ -f "$PKG_COMMIT" ]] && from="$(<"$PKG_COMMIT")"
 
-  say "actualizando el sistema (pacman)..."
   # OMARCHY_ALLOW_DIRECT_PACMAN=1: en una máquina que viene de Omarchy, su hook
   # 00-omarchy-update-guard aborta todo `pacman -Syu` que no lance `omarchy update`.
   # `env` hace que la variable llegue a pacman a través de sudo. En Arch sin
   # Omarchy nadie la lee.
-  sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Syu --noconfirm
+  if [[ "$mode" == full ]]; then
+    say "actualizando el sistema (pacman)..."
+    sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Syu --noconfirm
 
-  update_packages
+    update_packages
 
-  if [[ -n "$AUR" ]]; then
-    say "actualizando el AUR..."
-    "$AUR" -Sua --noconfirm || warn "algún paquete del AUR falló"
-  fi
+    if [[ -n "$AUR" ]]; then
+      say "actualizando el AUR..."
+      "$AUR" -Sua --noconfirm || warn "algún paquete del AUR falló"
+    fi
 
-  if command -v flatpak &>/dev/null; then
-    say "actualizando flatpak..."
-    flatpak update --user -y || true
+    if command -v flatpak &>/dev/null; then
+      say "actualizando flatpak..."
+      flatpak update --user -y || true
+    fi
+  else
+    say "modo --no-system: se omite pacman, AUR y flatpak"
   fi
 
   say "re-desplegando nanuk-files..."
@@ -404,7 +420,7 @@ cmd_update() {
   # El paso 05 (splash de arranque, autologin, PAM/keyring) toca /etc y /boot y
   # regenera el initramfs, así que no se relanza siempre: solo si cambió desde
   # la versión de Nanuk que tenías aplicada.
-  if [[ -n "$from" ]] && git -C "$REPO" cat-file -e "$from^{commit}" 2>/dev/null \
+  if [[ "$mode" == full ]] && [[ -n "$from" ]] && git -C "$REPO" cat-file -e "$from^{commit}" 2>/dev/null \
      && ! git -C "$REPO" diff --quiet "$from" HEAD -- install/05-desktop.sh themes/nanuk/plymouth; then
     say "cambió el arranque/sistema de Nanuk: re-aplicando 05-desktop (tarda un poco)..."
     bash "$REPO/install/05-desktop.sh" || warn "05-desktop falló; reintenta: bash $REPO/install/05-desktop.sh"
@@ -939,6 +955,7 @@ nanuk — la CLI del sistema. En Nanuk conviven repos oficiales, AUR y flatpak.
   nanuk sync                   instala todo lo de tu lista (máquina nueva)
   nanuk update                 actualiza Nanuk (git pull), sistema, AUR, flatpak,
                                instala los paquetes nuevos de Nanuk y re-despliega la config
+  nanuk update --no-system     solo Nanuk: repo + redeploy (sin pacman, AUR ni flatpak)
   nanuk check [--ask]          ¿hay versión nueva de Nanuk? --ask pregunta si actualizar
                                (la rueda de la barra; solo Nanuk la enciende)
   nanuk webapp add "Nombre" <url>   crea una app web (Brave, ventana propia) en tu capa

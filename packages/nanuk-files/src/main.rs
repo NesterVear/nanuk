@@ -58,7 +58,7 @@ impl Default for AppConfig {
         AppConfig {
             grid_mode: true,
             show_hidden: false,
-            sidebar_pos: 190,
+            sidebar_pos: 210,
             width: 890,
             height: 550,
             sort_key: SortKey::Name,
@@ -344,12 +344,49 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+const APP_CSS: &str = r#"
+entry { color: #ffffff; caret-color: #9fd8ff; }
+entry > text > placeholder, entry placeholder { color: #808080; }
+entry selection { background-color: #9fd8ff; color: #000000; }
+.path-label { color: #ffffff; padding: 7px 10px; font-size: 11pt; }
+.path-label:hover { background-color: #141414; }
+.toolbar-box { padding: 6px 8px; }
+.toolbar-box entry { border: 1px solid #1a1a1a; }
+.toolbar-box entry:focus-within { border-color: #9fd8ff; }
+.sidebar-label { font-size: 11pt; }
+.grid-caption, .list-caption { font-size: 11pt; }
+"#;
+
+fn load_app_css() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_data(APP_CSS);
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+fn icon_button(icon: &str, size: i32, tooltip: &str) -> gtk::Button {
+    let img = gtk::Image::builder()
+        .icon_name(icon)
+        .pixel_size(size)
+        .build();
+    let b = gtk::Button::new();
+    b.set_child(Some(&img));
+    b.set_tooltip_text(Some(tooltip));
+    b
+}
+
 #[derive(Clone)]
 struct Ui {
     store: gio::ListStore,
     selection: gtk::MultiSelection,
     status: gtk::Label,
     path_entry: gtk::Entry,
+    path_label: gtk::Label,
     back: gtk::Button,
     fwd: gtk::Button,
 }
@@ -558,6 +595,7 @@ where
 }
 
 fn build_ui(app: &adw::Application) {
+    load_app_css();
     let cfg = load_config();
     let home_file = gio::File::for_path(home_dir());
     let state = Rc::new(RefCell::new(State {
@@ -586,29 +624,47 @@ fn build_ui(app: &adw::Application) {
         .build();
 
     let header = adw::HeaderBar::new();
-    let btn_back = gtk::Button::from_icon_name("go-previous-symbolic");
-    let btn_fwd = gtk::Button::from_icon_name("go-next-symbolic");
-    let btn_up = gtk::Button::from_icon_name("go-up-symbolic");
-    let btn_home = gtk::Button::from_icon_name("go-home-symbolic");
-    btn_back.set_tooltip_text(Some("Atrás (Alt+Izquierda)"));
-    btn_fwd.set_tooltip_text(Some("Adelante (Alt+Derecha)"));
-    btn_up.set_tooltip_text(Some("Subir (Alt+Arriba)"));
-    btn_home.set_tooltip_text(Some("Inicio"));
+    let btn_back = icon_button("go-previous-symbolic", 20, "Atrás (Alt+Izquierda)");
+    let btn_fwd = icon_button("go-next-symbolic", 20, "Adelante (Alt+Derecha)");
+    let btn_up = icon_button("go-up-symbolic", 20, "Subir (Alt+Arriba)");
+    let btn_home = icon_button("go-home-symbolic", 20, "Inicio");
+    let header_title = gtk::Label::new(Some("Nanuk Files"));
+    header_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    header_title.add_css_class("title");
 
     let path_entry = gtk::Entry::builder()
         .hexpand(true)
-        .placeholder_text("/ruta/a/carpeta o smb://servidor/recurso — Enter para ir")
+        .placeholder_text("Ruta o smb://servidor/recurso — Enter para ir")
         .build();
+    let path_label = gtk::Label::builder()
+        .halign(gtk::Align::Fill)
+        .valign(gtk::Align::Center)
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::Middle)
+        .single_line_mode(true)
+        .build();
+    path_label.add_css_class("path-label");
+    path_label.set_tooltip_text(Some("Clic para editar la ruta (Ctrl+L)"));
+    let path_stack = gtk::Stack::new();
+    path_stack.set_hexpand(true);
+    path_stack.add_named(&path_label, Some("label"));
+    path_stack.add_named(&path_entry, Some("entry"));
+    path_stack.set_visible_child_name("label");
+
     let search = gtk::SearchEntry::builder()
-        .placeholder_text("Filtrar… (Ctrl+F)")
-        .width_request(180)
+        .placeholder_text("Filtrar…")
+        .width_request(150)
         .build();
-    let btn_view = gtk::Button::from_icon_name(if cfg.grid_mode {
-        "view-list-symbolic"
-    } else {
-        "view-grid-symbolic"
-    });
-    btn_view.set_tooltip_text(Some("Alternar vista lista/cuadrícula"));
+    let btn_view = icon_button(
+        if cfg.grid_mode {
+            "view-list-symbolic"
+        } else {
+            "view-grid-symbolic"
+        },
+        20,
+        "Alternar vista lista/cuadrícula",
+    );
 
     let menu = gio::Menu::new();
     menu.append(Some("Carpeta nueva"), Some("win.mkdir"));
@@ -623,19 +679,48 @@ fn build_ui(app: &adw::Application) {
     sort_menu.append(Some("Por fecha"), Some("win.sort-modified"));
     sort_menu.append(Some("Invertir orden"), Some("win.sort-reverse"));
     menu.append_submenu(Some("Ordenar"), &sort_menu);
-    let menu_btn = gtk::MenuButton::builder()
+    let menu_img = gtk::Image::builder()
         .icon_name("open-menu-symbolic")
+        .pixel_size(20)
+        .build();
+    let menu_btn = gtk::MenuButton::builder()
         .menu_model(&menu)
+        .child(&menu_img)
+        .tooltip_text("Menú")
         .build();
 
     header.pack_start(&btn_back);
     header.pack_start(&btn_fwd);
     header.pack_start(&btn_up);
     header.pack_start(&btn_home);
-    header.set_title_widget(Some(&path_entry));
+    header.set_title_widget(Some(&header_title));
     header.pack_end(&menu_btn);
-    header.pack_end(&btn_view);
-    header.pack_end(&search);
+
+    let toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    toolbar.add_css_class("toolbar-box");
+    toolbar.append(&path_stack);
+    toolbar.append(&search);
+    toolbar.append(&btn_view);
+
+    {
+        let stack_c = path_stack.clone();
+        let entry_c = path_entry.clone();
+        let click = gtk::GestureClick::builder().button(1).build();
+        click.connect_released(move |_, _, _, _| {
+            stack_c.set_visible_child_name("entry");
+            entry_c.grab_focus();
+            entry_c.select_region(0, -1);
+        });
+        path_label.add_controller(click);
+    }
+    {
+        let stack_c = path_stack.clone();
+        let focus = gtk::EventControllerFocus::new();
+        focus.connect_leave(move |_| {
+            stack_c.set_visible_child_name("label");
+        });
+        path_entry.add_controller(focus);
+    }
 
     let store = gio::ListStore::new::<FileItem>();
     let selection = gtk::MultiSelection::new(Some(store.clone()));
@@ -674,7 +759,7 @@ fn build_ui(app: &adw::Application) {
 
     let sidebar_list = gtk::ListBox::new();
     sidebar_list.set_selection_mode(gtk::SelectionMode::None);
-    let sidebar_sw = gtk::ScrolledWindow::builder().width_request(190).build();
+    let sidebar_sw = gtk::ScrolledWindow::builder().width_request(200).build();
     sidebar_sw.set_child(Some(&sidebar_list));
     let sidebar = Sidebar {
         list: sidebar_list,
@@ -683,10 +768,12 @@ fn build_ui(app: &adw::Application) {
     let split = gtk::Paned::new(gtk::Orientation::Horizontal);
     split.set_start_child(Some(&sidebar_sw));
     split.set_end_child(Some(&stack));
-    split.set_position(cfg.sidebar_pos.max(120));
+    split.set_position(cfg.sidebar_pos.max(150));
 
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.append(&header);
+    vbox.append(&toolbar);
+    vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     vbox.append(&split);
     vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     vbox.append(&status);
@@ -697,6 +784,7 @@ fn build_ui(app: &adw::Application) {
         selection: selection.clone(),
         status: status.clone(),
         path_entry: path_entry.clone(),
+        path_label: path_label.clone(),
         back: btn_back.clone(),
         fwd: btn_fwd.clone(),
     };
@@ -768,12 +856,14 @@ fn build_ui(app: &adw::Application) {
         let st = state.clone();
         let r = refresh.clone();
         let win = window.clone();
+        let stack_c = path_stack.clone();
         path_entry.connect_activate(move |e| {
             let text = e.text().to_string();
             let file = location_from_text(&text);
             if let Some(p) = file.path() {
                 if p.is_dir() {
                     navigate_to(&st, file);
+                    stack_c.set_visible_child_name("label");
                     r();
                 } else {
                     show_error(&win, &format!("No existe: {}", p.display()));
@@ -781,8 +871,10 @@ fn build_ui(app: &adw::Application) {
             } else {
                 let st2 = st.clone();
                 let r2 = r.clone();
+                let stack_c2 = stack_c.clone();
                 open_location(file, &win, move |f| {
                     navigate_to(&st2, f);
+                    stack_c2.set_visible_child_name("label");
                     r2();
                 });
             }
@@ -867,6 +959,7 @@ fn build_ui(app: &adw::Application) {
         let sel = selection.clone();
         let save = save_cfg.clone();
         let path_entry_c = path_entry.clone();
+        let path_stack_c = path_stack.clone();
         let search_c = search.clone();
         let key = gtk::EventControllerKey::new();
         key.connect_key_pressed(move |_, keyval, _, mods| {
@@ -888,6 +981,7 @@ fn build_ui(app: &adw::Application) {
             if ctrl {
                 match keyval {
                     Key::l | Key::L => {
+                        path_stack_c.set_visible_child_name("entry");
                         path_entry_c.grab_focus();
                         path_entry_c.select_region(0, -1);
                         return glib::Propagation::Stop;
@@ -942,7 +1036,13 @@ fn build_ui(app: &adw::Application) {
                 }
             }
             if keyval == Key::Escape {
-                if !search_c.text().is_empty() {
+                if path_stack_c
+                    .visible_child_name()
+                    .map(|n| n.as_str() == "entry")
+                    .unwrap_or(false)
+                {
+                    path_stack_c.set_visible_child_name("label");
+                } else if !search_c.text().is_empty() {
                     search_c.set_text("");
                 }
                 return glib::Propagation::Stop;
@@ -1072,11 +1172,101 @@ fn location_from_text(text: &str) -> gio::File {
     }
 }
 
-fn file_display(file: &gio::File) -> String {
-    match file.path() {
-        Some(p) => p.display().to_string(),
-        None => file.uri().to_string(),
+fn decode_percent(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn gvfs_display(path: &str) -> Option<String> {
+    let (before, after) = path.split_once("/gvfs/")?;
+    if !before.starts_with("/run/user/") {
+        return None;
+    }
+    let (mount, rest) = match after.split_once('/') {
+        Some((m, r)) => (m, format!("/{r}")),
+        None => (after, String::new()),
+    };
+    if let Some(params) = mount.strip_prefix("smb-share:") {
+        let mut server = String::new();
+        let mut share = String::new();
+        for kv in params.split(',') {
+            if let Some((k, v)) = kv.split_once('=') {
+                match k {
+                    "server" => server = v.to_string(),
+                    "share" => share = v.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        if server.is_empty() {
+            return None;
+        }
+        let mut out = format!("smb://{server}");
+        if !share.is_empty() {
+            out.push('/');
+            out.push_str(&share);
+        }
+        out.push_str(&rest);
+        return Some(decode_percent(&out));
+    }
+    let scheme = if mount.starts_with("ftp:") {
+        "ftp"
+    } else if mount.starts_with("sftp:") {
+        "sftp"
+    } else {
+        return None;
+    };
+    let params = mount.split_once(':').map(|(_, p)| p).unwrap_or("");
+    let mut host = String::new();
+    let mut user = String::new();
+    for kv in params.split(',') {
+        if let Some((k, v)) = kv.split_once('=') {
+            match k {
+                "host" => host = v.to_string(),
+                "user" => user = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+    if host.is_empty() {
+        return None;
+    }
+    let mut out = format!("{scheme}://");
+    if !user.is_empty() {
+        out.push_str(&decode_percent(&user));
+        out.push('@');
+    }
+    out.push_str(&host);
+    out.push_str(&rest);
+    Some(decode_percent(&out))
+}
+
+fn file_display(file: &gio::File) -> String {
+    let uri = file.uri().to_string();
+    if let Some(p) = file.path() {
+        let ps = p.display().to_string();
+        if let Some(pretty) = gvfs_display(&ps) {
+            return pretty;
+        }
+        if !uri.starts_with("file://") {
+            return uri;
+        }
+        return ps;
+    }
+    uri
 }
 
 fn open_location<F: FnOnce(gio::File) + 'static>(
@@ -1167,7 +1357,12 @@ fn filtered_sorted(s: &State) -> Vec<CachedEntry> {
 
 fn refresh_dir(state: &Rc<RefCell<State>>, ui: &Ui, win: &adw::ApplicationWindow) {
     let dir = state.borrow().current.clone();
-    ui.path_entry.set_text(&file_display(&dir));
+    let display = file_display(&dir);
+    ui.path_entry.set_text(&display);
+    ui.path_label.set_text(&display);
+    ui.path_entry.set_tooltip_text(Some(&display));
+    ui.path_label
+        .set_tooltip_text(Some(&format!("{display}\nClic para editar (Ctrl+L)")));
     {
         let s = state.borrow();
         ui.back.set_sensitive(s.hist_pos > 0);
@@ -1184,7 +1379,6 @@ fn refresh_dir(state: &Rc<RefCell<State>>, ui: &Ui, win: &adw::ApplicationWindow
         s.list_cancel = Some(cancel.clone());
         s.nav_gen
     };
-    let display = file_display(&dir);
     ui.status.set_text(&format!("Cargando {display}…"));
     let st = state.clone();
     let ui_c = ui.clone();
@@ -1563,18 +1757,20 @@ fn add_sidebar_row(
     network_uri: Option<String>,
 ) {
     let row = gtk::ListBoxRow::new();
-    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    b.set_margin_start(10);
-    b.set_margin_end(10);
-    b.set_margin_top(6);
-    b.set_margin_bottom(6);
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    b.set_margin_start(12);
+    b.set_margin_end(12);
+    b.set_margin_top(8);
+    b.set_margin_bottom(8);
     let icon = gtk::Image::from_icon_name(icon_name);
-    icon.set_pixel_size(18);
+    icon.set_pixel_size(24);
     b.append(&icon);
     let l = gtk::Label::new(Some(label));
     l.set_halign(gtk::Align::Start);
     l.set_hexpand(true);
     l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    l.set_tooltip_text(Some(label));
+    l.add_css_class("sidebar-label");
     b.append(&l);
     row.set_child(Some(&b));
     let st = state.clone();
@@ -1956,11 +2152,12 @@ fn list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
         row.set_margin_top(4);
         row.set_margin_bottom(4);
         let icon = gtk::Image::new();
-        icon.set_pixel_size(32);
+        icon.set_pixel_size(40);
         let name = gtk::Label::new(None);
         name.set_halign(gtk::Align::Start);
         name.set_hexpand(true);
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name.add_css_class("list-caption");
         let size = gtk::Label::new(None);
         size.set_width_chars(10);
         size.set_halign(gtk::Align::End);
@@ -2041,12 +2238,13 @@ fn grid_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
         b.set_margin_top(8);
         b.set_margin_bottom(8);
         let icon = gtk::Image::new();
-        icon.set_pixel_size(64);
+        icon.set_pixel_size(80);
         let name = gtk::Label::new(None);
         name.set_wrap(true);
         name.set_max_width_chars(14);
         name.set_ellipsize(gtk::pango::EllipsizeMode::End);
         name.set_justify(gtk::Justification::Center);
+        name.add_css_class("grid-caption");
         b.append(&icon);
         b.append(&name);
 
@@ -2739,5 +2937,19 @@ mod tests {
         assert_eq!(remote.uri().trim_end_matches('/'), "smb://nas/public");
         let local = location_from_text("/tmp");
         assert_eq!(local.path(), Some(PathBuf::from("/tmp")));
+    }
+
+    #[test]
+    fn gvfs_paths_are_pretty() {
+        let p = "/run/user/1000/gvfs/smb-share:server=192.168.100.26,share=almacen/carpeta%20uno";
+        assert_eq!(
+            gvfs_display(p).as_deref(),
+            Some("smb://192.168.100.26/almacen/carpeta uno")
+        );
+        assert_eq!(
+            gvfs_display("/run/user/1000/gvfs/ftp:host=nas.local/dir").as_deref(),
+            Some("ftp://nas.local/dir")
+        );
+        assert_eq!(gvfs_display("/home/user/Documentos"), None);
     }
 }
