@@ -9,6 +9,8 @@ configuración.**
 
 Web: [nestervear.github.io/nanuk](https://nestervear.github.io/nanuk/)
 
+> **In English:** Nanuk is a personal operating system based on **Arch Linux** + **Hyprland**, inspired by Omarchy: minimalist, deep black with a single ice accent, built for **programming** and **3D printing**. It ships an installable ISO, an automated installer, and its own update CLI (`nanuk check` / `nanuk update`) with one golden rule: **updates never touch your configuration**. You can also migrate from Omarchy without reinstalling. The documentation below is in Spanish.
+
 ## Requisitos
 
 | | Mínimo | Recomendado |
