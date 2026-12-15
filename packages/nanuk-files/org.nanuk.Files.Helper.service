@@ -1,0 +1,4 @@
+[D-BUS Service]
+Name=org.nanuk.Files.Helper
+Exec=/usr/bin/nanuk-files --helper
+User=root

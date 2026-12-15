@@ -6,7 +6,8 @@ pkgdesc="Gestor de archivos de Nanuk OS (GTK4, minimalista, con escalado a sudo 
 arch=('x86_64')
 url="https://github.com/nestervear/nanuk"
 license=('MIT')
-depends=('gtk4' 'libadwaita' 'polkit')
+depends=('gtk4' 'libadwaita' 'polkit' 'gvfs')
+optdepends=('gvfs-smb: conexiones SMB/CIFS')
 makedepends=('cargo' 'pkgconf')
 source=()
 sha256sums=()
@@ -21,4 +22,6 @@ package() {
   install -Dm755 "target/release/nanuk-files" "$pkgdir/usr/bin/nanuk-files"
   install -Dm644 "nanuk-files.desktop" "$pkgdir/usr/share/applications/org.nanuk.Files.desktop"
   install -Dm644 "org.nanuk.files.policy" "$pkgdir/usr/share/polkit-1/actions/org.nanuk.files.policy"
+  install -Dm644 "org.nanuk.Files.Helper.conf" "$pkgdir/usr/share/dbus-1/system.d/org.nanuk.Files.Helper.conf"
+  install -Dm644 "org.nanuk.Files.Helper.service" "$pkgdir/usr/share/dbus-1/system-services/org.nanuk.Files.Helper.service"
 }

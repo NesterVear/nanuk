@@ -2,24 +2,87 @@ mod items;
 mod ops;
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
+use gtk::gdk;
 use gtk::{gio, glib};
+use gtk::glib::variant::ToVariant;
 
 use items::FileItem;
 
+const HELPER_NAME: &str = "org.nanuk.Files.Helper";
+const HELPER_PATH: &str = "/org/nanuk/Files/Helper";
+const HELPER_IFACE: &str = "org.nanuk.Files.Helper";
+const POLKIT_ACTION: &str = "org.nanuk.files.privileged";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortKey {
+    Name,
+    Size,
+    Modified,
+}
+
+impl SortKey {
+    fn as_str(self) -> &'static str {
+        match self {
+            SortKey::Name => "name",
+            SortKey::Size => "size",
+            SortKey::Modified => "modified",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "name" => Some(SortKey::Name),
+            "size" => Some(SortKey::Size),
+            "modified" => Some(SortKey::Modified),
+            _ => None,
+        }
+    }
+}
+
+struct AppConfig {
+    grid_mode: bool,
+    show_hidden: bool,
+    sidebar_pos: i32,
+    width: i32,
+    height: i32,
+    sort_key: SortKey,
+    sort_desc: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        AppConfig {
+            grid_mode: true,
+            show_hidden: false,
+            sidebar_pos: 190,
+            width: 890,
+            height: 550,
+            sort_key: SortKey::Name,
+            sort_desc: false,
+        }
+    }
+}
+
 struct State {
-    current: PathBuf,
-    history: Vec<PathBuf>,
+    current: gio::File,
+    history: Vec<gio::File>,
     hist_pos: usize,
     show_hidden: bool,
     query: String,
     grid_mode: bool,
-    clipboard: Vec<PathBuf>,
+    clipboard: Vec<gio::File>,
     clipboard_cut: bool,
     store_all: Vec<CachedEntry>,
+    network: Vec<String>,
+    sort_key: SortKey,
+    sort_desc: bool,
+    monitor: Option<(String, gio::FileMonitor)>,
+    list_cancel: Option<gio::Cancellable>,
+    nav_gen: u64,
 }
 
 #[derive(Clone)]
@@ -27,8 +90,17 @@ struct CachedEntry {
     item: FileItem,
 }
 
+#[derive(Clone)]
+struct SelectedItem {
+    file: gio::File,
+    is_dir: bool,
+}
+
 fn main() -> glib::ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--helper") {
+        return run_helper();
+    }
     if let Some(i) = args.iter().position(|a| a == "--priv-op") {
         return run_priv_op(&args[i + 1..]);
     }
@@ -37,6 +109,94 @@ fn main() -> glib::ExitCode {
         .build();
     app.connect_activate(build_ui);
     app.run()
+}
+
+fn validate_priv_op(op: &str, paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("faltan rutas".into());
+    }
+    for p in paths {
+        if !p.is_absolute() {
+            return Err(format!("ruta no absoluta: {}", p.display()));
+        }
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!("ruta no permitida: {}", p.display()));
+        }
+        if p == Path::new("/") {
+            return Err("no se permite operar sobre /".into());
+        }
+    }
+    match op {
+        "delete" => {
+            for p in paths {
+                if p.parent().is_none() || p.parent() == Some(Path::new("/")) {
+                    return Err(format!(
+                        "no se permite borrar {} como administrador",
+                        p.display()
+                    ));
+                }
+            }
+        }
+        "mkdir" | "touch" => {
+            if paths.len() != 1 {
+                return Err("args inválidos".into());
+            }
+        }
+        "rename" => {
+            if paths.len() != 2 {
+                return Err("args inválidos".into());
+            }
+        }
+        "move" | "copy" => {
+            if paths.len() < 2 {
+                return Err("args inválidos".into());
+            }
+        }
+        _ => return Err(format!("operación desconocida: {op}")),
+    }
+    Ok(())
+}
+
+fn apply_priv_op(op: &str, paths: &[PathBuf]) -> Result<(), String> {
+    validate_priv_op(op, paths)?;
+    match op {
+        "delete" => {
+            let f = ops::delete_permanent(paths);
+            if f.is_empty() {
+                Ok(())
+            } else {
+                Err(f[0].1.clone())
+            }
+        }
+        "mkdir" => std::fs::create_dir_all(&paths[0]).map_err(|e| e.to_string()),
+        "touch" => std::fs::write(&paths[0], b"").map_err(|e| e.to_string()),
+        "rename" => std::fs::rename(&paths[0], &paths[1]).map_err(|e| e.to_string()),
+        "move" => {
+            let dest = paths.last().unwrap().clone();
+            let mut err: Option<String> = None;
+            for src in &paths[..paths.len() - 1] {
+                let target = dest.join(src.file_name().unwrap_or_default());
+                if let Err(e) = std::fs::rename(src, &target) {
+                    err = Some(e.to_string());
+                    break;
+                }
+            }
+            err.map(Err).unwrap_or(Ok(()))
+        }
+        "copy" => {
+            let dest = paths.last().unwrap().clone();
+            let mut err: Option<String> = None;
+            for src in &paths[..paths.len() - 1] {
+                let target = dest.join(src.file_name().unwrap_or_default());
+                if let Err(e) = copy_recursive(src, &target) {
+                    err = Some(e.to_string());
+                    break;
+                }
+            }
+            err.map(Err).unwrap_or(Ok(()))
+        }
+        _ => Err(format!("operación desconocida: {op}")),
+    }
 }
 
 fn run_priv_op(args: &[String]) -> glib::ExitCode {
@@ -48,65 +208,126 @@ fn run_priv_op(args: &[String]) -> glib::ExitCode {
         .cloned()
         .collect();
     let paths: Vec<PathBuf> = rest.iter().map(PathBuf::from).collect();
-    let res: Result<(), String> = match op {
-        "delete" => {
-            let f = ops::delete_permanent(&paths);
-            if f.is_empty() {
-                Ok(())
-            } else {
-                Err(f[0].1.clone())
-            }
-        }
-        "mkdir" => std::fs::create_dir_all(&paths[0]).map_err(|e| e.to_string()),
-        "touch" => std::fs::write(&paths[0], b"").map_err(|e| e.to_string()),
-        "rename" => {
-            if paths.len() == 2 {
-                std::fs::rename(&paths[0], &paths[1]).map_err(|e| e.to_string())
-            } else {
-                Err("args inválidos".into())
-            }
-        }
-        "move" => {
-            if paths.len() >= 2 {
-                let dest = paths.last().unwrap().clone();
-                let mut err: Option<String> = None;
-                for src in &paths[..paths.len() - 1] {
-                    let target = dest.join(src.file_name().unwrap_or_default());
-                    if let Err(e) = std::fs::rename(src, &target) {
-                        err = Some(e.to_string());
-                        break;
-                    }
-                }
-                err.map(Err).unwrap_or(Ok(()))
-            } else {
-                Err("args inválidos".into())
-            }
-        }
-        "copy" => {
-            if paths.len() >= 2 {
-                let dest = paths.last().unwrap().clone();
-                let mut err: Option<String> = None;
-                for src in &paths[..paths.len() - 1] {
-                    let target = dest.join(src.file_name().unwrap_or_default());
-                    if let Err(e) = copy_recursive(src, &target) {
-                        err = Some(e.to_string());
-                        break;
-                    }
-                }
-                err.map(Err).unwrap_or(Ok(()))
-            } else {
-                Err("args inválidos".into())
-            }
-        }
-        _ => Err(format!("operación desconocida: {op}")),
-    };
-    match res {
+    match apply_priv_op(op, &paths) {
         Ok(()) => glib::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("nanuk-files --priv-op: {e}");
             glib::ExitCode::FAILURE
         }
     }
+}
+
+const HELPER_XML: &str = r#"<node>
+  <interface name="org.nanuk.Files.Helper">
+    <method name="Exec">
+      <arg type="s" name="op" direction="in"/>
+      <arg type="as" name="paths" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="s" name="message" direction="out"/>
+    </method>
+  </interface>
+</node>"#;
+
+fn polkit_authorize(conn: &gio::DBusConnection, sender: &str) -> bool {
+    let mut subject_details: HashMap<String, glib::Variant> = HashMap::new();
+    subject_details.insert("name".to_string(), sender.to_variant());
+    let subject = ("system-bus-name".to_string(), subject_details);
+    let details: HashMap<String, String> = HashMap::new();
+    let params = (subject, POLKIT_ACTION.to_string(), details, 1u32).to_variant();
+    let reply = match conn.call_sync(
+        Some("org.freedesktop.PolicyKit1"),
+        "/org/freedesktop/PolicyKit1/Authority",
+        "org.freedesktop.PolicyKit1.Authority",
+        "CheckAuthorization",
+        Some(&params),
+        None,
+        gio::DBusCallFlags::NONE,
+        600_000,
+        None::<&gio::Cancellable>,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("nanuk-files helper: polkit: {e}");
+            return false;
+        }
+    };
+    reply
+        .get::<(bool, bool, HashMap<String, String>)>()
+        .map(|(authorized, _, _)| authorized)
+        .unwrap_or(false)
+}
+
+fn run_helper() -> glib::ExitCode {
+    let conn = match gio::bus_get_sync(gio::BusType::System, None::<&gio::Cancellable>) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("nanuk-files helper: no se pudo conectar al bus del sistema: {e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let request = (HELPER_NAME.to_string(), 0u32).to_variant();
+    if let Err(e) = conn.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "RequestName",
+        Some(&request),
+        None,
+        gio::DBusCallFlags::NONE,
+        5000,
+        None::<&gio::Cancellable>,
+    ) {
+        eprintln!("nanuk-files helper: no se pudo tomar el nombre D-Bus: {e}");
+        return glib::ExitCode::FAILURE;
+    }
+    let node = match gio::DBusNodeInfo::for_xml(HELPER_XML) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("nanuk-files helper: XML inválido: {e}");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let iface = match node.lookup_interface(HELPER_IFACE) {
+        Some(i) => i,
+        None => {
+            eprintln!("nanuk-files helper: interfaz no encontrada");
+            return glib::ExitCode::FAILURE;
+        }
+    };
+    let conn_c = conn.clone();
+    let reg = conn
+        .register_object(HELPER_PATH, &iface)
+        .method_call(move |_conn, sender, _path, _iface, method, params, invocation| {
+            if method != "Exec" {
+                invocation.return_dbus_error(
+                    "org.nanuk.Files.Helper.UnknownMethod",
+                    "Método desconocido",
+                );
+                return;
+            }
+            let sender = sender.unwrap_or("").to_string();
+            let (op, args): (String, Vec<String>) = params.get().unwrap_or_default();
+            if !polkit_authorize(&conn_c, &sender) {
+                invocation.return_value(Some(
+                    &(false, "Permiso denegado.".to_string()).to_variant(),
+                ));
+                return;
+            }
+            let paths: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+            let (ok, msg) = match apply_priv_op(&op, &paths) {
+                Ok(()) => (true, String::new()),
+                Err(e) => (false, e),
+            };
+            invocation.return_value(Some(&(ok, msg).to_variant()));
+        })
+        .build();
+    if let Err(e) = reg {
+        eprintln!("nanuk-files helper: no se pudo registrar el objeto: {e}");
+        return glib::ExitCode::FAILURE;
+    }
+    let ml = glib::MainLoop::new(None, false);
+    ml.run();
+    glib::ExitCode::SUCCESS
 }
 
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -126,34 +347,242 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
 #[derive(Clone)]
 struct Ui {
     store: gio::ListStore,
+    selection: gtk::MultiSelection,
     status: gtk::Label,
     path_entry: gtk::Entry,
     back: gtk::Button,
     fwd: gtk::Button,
 }
 
-fn build_ui(app: &adw::Application) {
-    // Nanuk fuerza el tema desde gsettings + gtk.css (negro #000, hielo #9fd8ff).
-    // No fijamos color-scheme aquí: se hereda del sistema.
+#[derive(Clone)]
+struct Sidebar {
+    list: gtk::ListBox,
+}
 
-    let home = home_dir();
+fn config_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("nanuk-files")
+}
+
+fn config_path() -> PathBuf {
+    config_dir().join("config.conf")
+}
+
+fn load_config() -> AppConfig {
+    let mut cfg = AppConfig::default();
+    if let Ok(txt) = std::fs::read_to_string(config_path()) {
+        for line in txt.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "grid_mode" => cfg.grid_mode = v == "true",
+                "show_hidden" => cfg.show_hidden = v == "true",
+                "sidebar_pos" => {
+                    if let Ok(n) = v.parse() {
+                        cfg.sidebar_pos = n;
+                    }
+                }
+                "width" => {
+                    if let Ok(n) = v.parse() {
+                        if n >= 400 {
+                            cfg.width = n;
+                        }
+                    }
+                }
+                "height" => {
+                    if let Ok(n) = v.parse() {
+                        if n >= 300 {
+                            cfg.height = n;
+                        }
+                    }
+                }
+                "sort_key" => {
+                    if let Some(sk) = SortKey::parse(v) {
+                        cfg.sort_key = sk;
+                    }
+                }
+                "sort_desc" => cfg.sort_desc = v == "true",
+                _ => {}
+            }
+        }
+    }
+    cfg
+}
+
+fn save_config(state: &Rc<RefCell<State>>, split: &gtk::Paned, window: &adw::ApplicationWindow) {
+    let s = state.borrow();
+    let body = format!(
+        "grid_mode={}\nshow_hidden={}\nsidebar_pos={}\nwidth={}\nheight={}\nsort_key={}\nsort_desc={}\n",
+        s.grid_mode,
+        s.show_hidden,
+        split.position(),
+        window.width().max(400),
+        window.height().max(300),
+        s.sort_key.as_str(),
+        s.sort_desc,
+    );
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, body);
+}
+
+fn network_label(uri: &str) -> String {
+    let without = uri.split_once("://").map(|(_, r)| r).unwrap_or(uri);
+    without.trim_end_matches('/').to_string()
+}
+
+fn is_network_uri(uri: &str) -> bool {
+    uri.split_once("://")
+        .map(|(s, _)| matches!(s, "smb" | "ftp" | "sftp" | "dav" | "davs" | "afp" | "nfs"))
+        .unwrap_or(false)
+}
+
+fn network_config_path() -> PathBuf {
+    config_dir().join("network-locations.txt")
+}
+
+fn load_network_locations() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(txt) = std::fs::read_to_string(network_config_path()) {
+        for line in txt.lines() {
+            let l = line.trim();
+            if !l.is_empty() && !l.starts_with('#') && !out.iter().any(|x| x == l) {
+                out.push(l.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn save_network_locations(list: &[String]) {
+    let file = network_config_path();
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = list.join("\n") + "\n";
+    let _ = std::fs::write(file, body);
+}
+
+fn network_mounts() -> Vec<String> {
+    let mon = gio::VolumeMonitor::get();
+    let mut out = Vec::new();
+    for m in mon.mounts() {
+        if m.is_shadowed() {
+            continue;
+        }
+        let uri = m.root().uri().to_string();
+        if is_network_uri(&uri) && !out.iter().any(|x| x == &uri) {
+            out.push(uri);
+        }
+    }
+    out
+}
+
+fn current_network_uris(state: &Rc<RefCell<State>>) -> Vec<String> {
+    let mut out = state.borrow().network.clone();
+    for uri in network_mounts() {
+        if !out.iter().any(|u| u == &uri) {
+            out.push(uri);
+        }
+    }
+    out
+}
+
+fn find_mount_for_uri(uri: &str) -> Option<gio::Mount> {
+    let base = uri.trim_end_matches('/');
+    let mon = gio::VolumeMonitor::get();
+    for m in mon.mounts() {
+        let root = m.root().uri().to_string();
+        let root = root.trim_end_matches('/');
+        if root == base || base.starts_with(&format!("{root}/")) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+fn encode_uri_part(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'.'
+            | b'_'
+            | b'~'
+            | b':'
+            | b'['
+            | b']' => out.push(b as char),
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn run_bg<F, T>(work: F, done: impl FnOnce(T) + 'static)
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    let done = Rc::new(RefCell::new(Some(done)));
+    glib::timeout_add_local(std::time::Duration::from_millis(25), move || {
+        match rx.try_recv() {
+            Ok(v) => {
+                if let Some(cb) = done.borrow_mut().take() {
+                    cb(v);
+                }
+                glib::ControlFlow::Break
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+        }
+    });
+}
+
+fn build_ui(app: &adw::Application) {
+    let cfg = load_config();
+    let home_file = gio::File::for_path(home_dir());
     let state = Rc::new(RefCell::new(State {
-        current: home.clone(),
-        history: vec![home],
+        current: home_file.clone(),
+        history: vec![home_file],
         hist_pos: 0,
-        show_hidden: false,
+        show_hidden: cfg.show_hidden,
         query: String::new(),
-        grid_mode: true,
+        grid_mode: cfg.grid_mode,
         clipboard: Vec::new(),
         clipboard_cut: false,
         store_all: Vec::new(),
+        network: load_network_locations(),
+        sort_key: cfg.sort_key,
+        sort_desc: cfg.sort_desc,
+        monitor: None,
+        list_cancel: None,
+        nav_gen: 0,
     }));
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Nanuk Files")
-        .default_width(890)
-        .default_height(550)
+        .default_width(cfg.width)
+        .default_height(cfg.height)
         .build();
 
     let header = adw::HeaderBar::new();
@@ -161,20 +590,24 @@ fn build_ui(app: &adw::Application) {
     let btn_fwd = gtk::Button::from_icon_name("go-next-symbolic");
     let btn_up = gtk::Button::from_icon_name("go-up-symbolic");
     let btn_home = gtk::Button::from_icon_name("go-home-symbolic");
-    btn_back.set_tooltip_text(Some("Atrás"));
-    btn_fwd.set_tooltip_text(Some("Adelante"));
-    btn_up.set_tooltip_text(Some("Subir"));
+    btn_back.set_tooltip_text(Some("Atrás (Alt+Izquierda)"));
+    btn_fwd.set_tooltip_text(Some("Adelante (Alt+Derecha)"));
+    btn_up.set_tooltip_text(Some("Subir (Alt+Arriba)"));
     btn_home.set_tooltip_text(Some("Inicio"));
 
     let path_entry = gtk::Entry::builder()
         .hexpand(true)
-        .placeholder_text("/ruta/a/carpeta — Enter para ir")
+        .placeholder_text("/ruta/a/carpeta o smb://servidor/recurso — Enter para ir")
         .build();
     let search = gtk::SearchEntry::builder()
-        .placeholder_text("Filtrar…")
+        .placeholder_text("Filtrar… (Ctrl+F)")
         .width_request(180)
         .build();
-    let btn_view = gtk::Button::from_icon_name("view-list-symbolic");
+    let btn_view = gtk::Button::from_icon_name(if cfg.grid_mode {
+        "view-list-symbolic"
+    } else {
+        "view-grid-symbolic"
+    });
     btn_view.set_tooltip_text(Some("Alternar vista lista/cuadrícula"));
 
     let menu = gio::Menu::new();
@@ -183,6 +616,13 @@ fn build_ui(app: &adw::Application) {
     menu.append(Some("Abrir terminal aquí"), Some("win.terminal"));
     menu.append(Some("Mostrar ocultos"), Some("win.toggle-hidden"));
     menu.append(Some("Pegar"), Some("win.paste"));
+    menu.append(Some("Conectar a servidor…"), Some("win.connect-network"));
+    let sort_menu = gio::Menu::new();
+    sort_menu.append(Some("Por nombre"), Some("win.sort-name"));
+    sort_menu.append(Some("Por tamaño"), Some("win.sort-size"));
+    sort_menu.append(Some("Por fecha"), Some("win.sort-modified"));
+    sort_menu.append(Some("Invertir orden"), Some("win.sort-reverse"));
+    menu.append_submenu(Some("Ordenar"), &sort_menu);
     let menu_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .menu_model(&menu)
@@ -202,12 +642,12 @@ fn build_ui(app: &adw::Application) {
 
     let list_view =
         gtk::ListView::new(Some(selection.clone()), None::<gtk::SignalListItemFactory>);
-    list_view.set_factory(Some(&list_factory()));
+    list_view.set_factory(Some(&list_factory(selection.clone())));
     list_view.set_show_separators(true);
 
     let grid_view =
         gtk::GridView::new(Some(selection.clone()), None::<gtk::SignalListItemFactory>);
-    grid_view.set_factory(Some(&grid_factory()));
+    grid_view.set_factory(Some(&grid_factory(selection.clone())));
     grid_view.set_max_columns(8);
     grid_view.set_min_columns(2);
 
@@ -222,7 +662,7 @@ fn build_ui(app: &adw::Application) {
         &gtk::ScrolledWindow::builder().child(&grid_view).build(),
         Some("grid"),
     );
-    stack.set_visible_child_name("grid");
+    stack.set_visible_child_name(if cfg.grid_mode { "grid" } else { "list" });
 
     let status = gtk::Label::builder()
         .halign(gtk::Align::Start)
@@ -232,11 +672,18 @@ fn build_ui(app: &adw::Application) {
         .margin_bottom(4)
         .build();
 
-    let sidebar = build_sidebar(state.clone());
+    let sidebar_list = gtk::ListBox::new();
+    sidebar_list.set_selection_mode(gtk::SelectionMode::None);
+    let sidebar_sw = gtk::ScrolledWindow::builder().width_request(190).build();
+    sidebar_sw.set_child(Some(&sidebar_list));
+    let sidebar = Sidebar {
+        list: sidebar_list,
+    };
+
     let split = gtk::Paned::new(gtk::Orientation::Horizontal);
-    split.set_start_child(Some(&sidebar));
+    split.set_start_child(Some(&sidebar_sw));
     split.set_end_child(Some(&stack));
-    split.set_position(190);
+    split.set_position(cfg.sidebar_pos.max(120));
 
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.append(&header);
@@ -247,20 +694,41 @@ fn build_ui(app: &adw::Application) {
 
     let ui = Ui {
         store: store.clone(),
+        selection: selection.clone(),
         status: status.clone(),
         path_entry: path_entry.clone(),
         back: btn_back.clone(),
         fwd: btn_fwd.clone(),
     };
 
-    let win_for_refresh = window.clone();
+    let refresh_holder: Rc<RefCell<Option<std::rc::Weak<dyn Fn()>>>> =
+        Rc::new(RefCell::new(None));
     let refresh: Rc<dyn Fn()> = {
         let st = state.clone();
         let ui = ui.clone();
-        Rc::new(move || refresh_dir(&st, &ui, &win_for_refresh))
+        let win = window.clone();
+        let holder = refresh_holder.clone();
+        Rc::new(move || {
+            refresh_dir(&st, &ui, &win);
+            if let Some(w) = holder.borrow().as_ref().and_then(|w| w.upgrade()) {
+                ensure_monitor(&st, &w);
+            }
+        })
+    };
+    *refresh_holder.borrow_mut() = Some(Rc::downgrade(&refresh));
+
+    let save_cfg: Rc<dyn Fn()> = {
+        let st = state.clone();
+        let split = split.clone();
+        let win = window.clone();
+        Rc::new(move || save_config(&st, &split, &win))
     };
 
-    add_actions(&window, &state, &refresh);
+    populate_sidebar(&sidebar, &state, &refresh, &window);
+    add_actions(&window, &state, &refresh, &sidebar, &save_cfg);
+
+    attach_drop_target(&list_view, &state, &refresh, &window);
+    attach_drop_target(&grid_view, &state, &refresh, &window);
 
     {
         let st = state.clone();
@@ -282,8 +750,7 @@ fn build_ui(app: &adw::Application) {
         let st = state.clone();
         let r = refresh.clone();
         btn_up.connect_clicked(move |_| {
-            let parent = st.borrow().current.parent().map(|p| p.to_path_buf());
-            if let Some(p) = parent {
+            if let Some(p) = st.borrow().current.parent() {
                 navigate_to(&st, p);
                 r();
             }
@@ -293,7 +760,7 @@ fn build_ui(app: &adw::Application) {
         let st = state.clone();
         let r = refresh.clone();
         btn_home.connect_clicked(move |_| {
-            navigate_to(&st, home_dir());
+            navigate_to(&st, gio::File::for_path(home_dir()));
             r();
         });
     }
@@ -302,12 +769,22 @@ fn build_ui(app: &adw::Application) {
         let r = refresh.clone();
         let win = window.clone();
         path_entry.connect_activate(move |e| {
-            let p = PathBuf::from(shellexpand(&e.text().to_string()));
-            if p.is_dir() {
-                navigate_to(&st, p);
-                r();
+            let text = e.text().to_string();
+            let file = location_from_text(&text);
+            if let Some(p) = file.path() {
+                if p.is_dir() {
+                    navigate_to(&st, file);
+                    r();
+                } else {
+                    show_error(&win, &format!("No existe: {}", p.display()));
+                }
             } else {
-                show_error(&win, &format!("No existe: {}", p.display()));
+                let st2 = st.clone();
+                let r2 = r.clone();
+                open_location(file, &win, move |f| {
+                    navigate_to(&st2, f);
+                    r2();
+                });
             }
         });
     }
@@ -323,15 +800,20 @@ fn build_ui(app: &adw::Application) {
         let st = state.clone();
         let stack_c = stack.clone();
         let btn_c = btn_view.clone();
+        let save = save_cfg.clone();
         btn_view.connect_clicked(move |_| {
-            let mut s = st.borrow_mut();
-            s.grid_mode = !s.grid_mode;
-            stack_c.set_visible_child_name(if s.grid_mode { "grid" } else { "list" });
-            btn_c.set_icon_name(if s.grid_mode {
+            let grid = {
+                let mut s = st.borrow_mut();
+                s.grid_mode = !s.grid_mode;
+                s.grid_mode
+            };
+            stack_c.set_visible_child_name(if grid { "grid" } else { "list" });
+            btn_c.set_icon_name(if grid {
                 "view-list-symbolic"
             } else {
                 "view-grid-symbolic"
             });
+            save();
         });
     }
     {
@@ -383,22 +865,164 @@ fn build_ui(app: &adw::Application) {
         let r = refresh.clone();
         let win = window.clone();
         let sel = selection.clone();
+        let save = save_cfg.clone();
+        let path_entry_c = path_entry.clone();
+        let search_c = search.clone();
         let key = gtk::EventControllerKey::new();
-        key.connect_key_pressed(move |_, keyval, _, _| {
-            use gtk::gdk::Key;
+        key.connect_key_pressed(move |_, keyval, _, mods| {
+            use gdk::Key;
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let alt = mods.contains(gdk::ModifierType::ALT_MASK);
             if keyval == Key::Delete || keyval == Key::KP_Delete {
-                trash_selection(&st, &win, &sel);
-                r();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
+                trash_selection(&win, &sel, &r);
+                return glib::Propagation::Stop;
             }
+            if keyval == Key::F5 {
+                r();
+                return glib::Propagation::Stop;
+            }
+            if keyval == Key::F2 && !ctrl {
+                rename_selection(&win, &sel, &r);
+                return glib::Propagation::Stop;
+            }
+            if ctrl {
+                match keyval {
+                    Key::l | Key::L => {
+                        path_entry_c.grab_focus();
+                        path_entry_c.select_region(0, -1);
+                        return glib::Propagation::Stop;
+                    }
+                    Key::f | Key::F => {
+                        search_c.grab_focus();
+                        return glib::Propagation::Stop;
+                    }
+                    Key::h | Key::H => {
+                        toggle_hidden(&st, &r, &save);
+                        return glib::Propagation::Stop;
+                    }
+                    Key::a | Key::A => {
+                        sel.select_all();
+                        return glib::Propagation::Stop;
+                    }
+                    Key::c | Key::C => {
+                        set_clipboard_from_selection(&sel, &st, false);
+                        return glib::Propagation::Stop;
+                    }
+                    Key::x | Key::X => {
+                        set_clipboard_from_selection(&sel, &st, true);
+                        return glib::Propagation::Stop;
+                    }
+                    Key::v | Key::V => {
+                        start_paste(&st, &win, &r);
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+            if alt {
+                match keyval {
+                    Key::Left => {
+                        navigate_rel(&st, -1);
+                        r();
+                        return glib::Propagation::Stop;
+                    }
+                    Key::Right => {
+                        navigate_rel(&st, 1);
+                        r();
+                        return glib::Propagation::Stop;
+                    }
+                    Key::Up => {
+                        if let Some(p) = st.borrow().current.parent() {
+                            navigate_to(&st, p);
+                            r();
+                        }
+                        return glib::Propagation::Stop;
+                    }
+                    _ => {}
+                }
+            }
+            if keyval == Key::Escape {
+                if !search_c.text().is_empty() {
+                    search_c.set_text("");
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
         });
         window.add_controller(key);
+    }
+    {
+        let save = save_cfg.clone();
+        window.connect_close_request(move |_| {
+            save();
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let st = state.clone();
+        let r = refresh.clone();
+        let sb = sidebar.clone();
+        let win = window.clone();
+        let mon = gio::VolumeMonitor::get();
+        mon.connect_mount_added(move |_, _| {
+            populate_sidebar(&sb, &st, &r, &win);
+        });
+    }
+    {
+        let st = state.clone();
+        let r = refresh.clone();
+        let sb = sidebar.clone();
+        let win = window.clone();
+        let mon = gio::VolumeMonitor::get();
+        mon.connect_mount_removed(move |_, m| {
+            let uri = m.root().uri().to_string();
+            if is_network_uri(&uri) {
+                let base = uri.trim_end_matches('/');
+                let cur = st.borrow().current.uri().to_string();
+                if cur == base || cur.starts_with(&format!("{base}/")) {
+                    navigate_to(&st, gio::File::for_path(home_dir()));
+                    r();
+                }
+                populate_sidebar(&sb, &st, &r, &win);
+            }
+        });
+    }
+    {
+        let st = state.clone();
+        let r = refresh.clone();
+        let sb = sidebar.clone();
+        let win = window.clone();
+        let mon = gio::VolumeMonitor::get();
+        mon.connect_mount_changed(move |_, m| {
+            if is_network_uri(&m.root().uri()) {
+                populate_sidebar(&sb, &st, &r, &win);
+            }
+        });
     }
 
     refresh();
     window.present();
+}
+
+fn ensure_monitor(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>) {
+    let current = state.borrow().current.clone();
+    let uri = current.uri().to_string();
+    if matches!(&state.borrow().monitor, Some((u, _)) if u == &uri) {
+        return;
+    }
+    let monitor = current
+        .monitor_directory(gio::FileMonitorFlags::NONE, None::<&gio::Cancellable>)
+        .ok();
+    let mut s = state.borrow_mut();
+    s.monitor = monitor.map(|m| {
+        let weak = Rc::downgrade(refresh);
+        m.connect_changed(move |_, _, _, _| {
+            if let Some(r) = weak.upgrade() {
+                r();
+            }
+        });
+        (uri, m)
+    });
 }
 
 fn activate_item(
@@ -410,11 +1034,15 @@ fn activate_item(
 ) {
     if let Some(obj) = sel.item(pos) {
         if let Ok(fi) = obj.downcast::<FileItem>() {
-            let p = PathBuf::from(fi.path());
+            let file = gio::File::for_uri(&fi.uri());
             if fi.is_dir() {
-                navigate_to(state, p);
-                refresh();
-            } else if let Err(e) = ops::open_with_default(&p) {
+                let st = state.clone();
+                let r = refresh.clone();
+                open_location(file, win, move |f| {
+                    navigate_to(&st, f);
+                    r();
+                });
+            } else if let Err(e) = ops::open_file(&file) {
                 show_error(win, &format!("No se pudo abrir:\n{e:#}"));
             }
         }
@@ -435,13 +1063,61 @@ fn shellexpand(t: &str) -> String {
     }
 }
 
-fn navigate_to(state: &Rc<RefCell<State>>, p: PathBuf) {
+fn location_from_text(text: &str) -> gio::File {
+    let t = text.trim();
+    if t.contains("://") {
+        gio::File::for_uri(t)
+    } else {
+        gio::File::for_path(PathBuf::from(shellexpand(t)))
+    }
+}
+
+fn file_display(file: &gio::File) -> String {
+    match file.path() {
+        Some(p) => p.display().to_string(),
+        None => file.uri().to_string(),
+    }
+}
+
+fn open_location<F: FnOnce(gio::File) + 'static>(
+    file: gio::File,
+    win: &adw::ApplicationWindow,
+    on_ready: F,
+) {
+    let uri = file.uri().to_string();
+    let scheme = uri.split_once("://").map(|(s, _)| s).unwrap_or("");
+    if file.path().is_some() || matches!(scheme, "trash" | "recent" | "network" | "computer") {
+        on_ready(file);
+        return;
+    }
+    if file
+        .find_enclosing_mount(None::<&gio::Cancellable>)
+        .is_ok()
+    {
+        on_ready(file);
+        return;
+    }
+    let op = gtk::MountOperation::new(Some(win));
+    let win_c = win.clone();
+    let file_c = file.clone();
+    file.mount_enclosing_volume(
+        gio::MountMountFlags::NONE,
+        Some(&op),
+        None::<&gio::Cancellable>,
+        move |res| match res {
+            Ok(()) => on_ready(file_c),
+            Err(e) => show_error(&win_c, &format!("No se pudo conectar:\n{e}")),
+        },
+    );
+}
+
+fn navigate_to(state: &Rc<RefCell<State>>, file: gio::File) {
     let mut s = state.borrow_mut();
     let pos = s.hist_pos;
     s.history.truncate(pos.saturating_add(1));
-    s.history.push(p.clone());
+    s.history.push(file.clone());
     s.hist_pos = s.history.len() - 1;
-    s.current = p;
+    s.current = file;
     s.query.clear();
 }
 
@@ -465,91 +1141,161 @@ fn filtered_sorted(s: &State) -> Vec<CachedEntry> {
         })
         .cloned()
         .collect();
+    let key = s.sort_key;
+    let desc = s.sort_desc;
     v.sort_by(|a, b| {
         if a.item.is_dir() != b.item.is_dir() {
             return b.item.is_dir().cmp(&a.item.is_dir());
         }
-        a.item
-            .name()
-            .to_lowercase()
-            .cmp(&b.item.name().to_lowercase())
+        let ord = match key {
+            SortKey::Name => a
+                .item
+                .name()
+                .to_lowercase()
+                .cmp(&b.item.name().to_lowercase()),
+            SortKey::Size => a.item.size_bytes().cmp(&b.item.size_bytes()),
+            SortKey::Modified => a.item.modified_ts().cmp(&b.item.modified_ts()),
+        };
+        if desc {
+            ord.reverse()
+        } else {
+            ord
+        }
     });
     v
 }
 
 fn refresh_dir(state: &Rc<RefCell<State>>, ui: &Ui, win: &adw::ApplicationWindow) {
     let dir = state.borrow().current.clone();
-    ui.path_entry.set_text(&dir.display().to_string());
-    ui.back
-        .set_sensitive(state.borrow().hist_pos > 0);
-    ui.fwd
-        .set_sensitive(state.borrow().hist_pos + 1 < state.borrow().history.len());
-    match ops::list_dir(&dir) {
-        Ok(entries) => {
-            let mut all = Vec::with_capacity(entries.len());
-            for e in entries {
-                let size_text = if e.is_dir {
-                    String::from("—")
-                } else {
-                    ops::human_size(e.size)
-                };
-                all.push(CachedEntry {
-                    item: FileItem::new(
-                        &e.name,
-                        &e.path.display().to_string(),
-                        &size_text,
-                        e.size,
-                        &ops::human_time(e.modified),
-                        &e.perms,
-                        e.is_dir,
-                        e.hidden,
-                        e.icon,
-                    ),
-                });
-            }
-            state.borrow_mut().store_all = all;
-            let vis = filtered_sorted(&state.borrow());
-            ui.store.remove_all();
-            for c in &vis {
-                ui.store.append(&c.item);
-            }
-            let ndir = vis.iter().filter(|c| c.item.is_dir()).count();
-            ui.status.set_text(&format!(
-                "{}  ·  {} carpetas, {} archivos",
-                dir.display(),
-                ndir,
-                vis.len() - ndir
-            ));
-        }
-        Err(e) => {
-            let msg = format!("No se pudo leer {}:\n{e:#}", dir.display());
-            if ops::is_permission_error(&format!("{e:#}")) {
-                ask_admin(
-                    win,
-                    "Se necesita permiso de administrador",
-                    &format!("{msg}\n\n¿Reintentar como administrador? Se te pedirá tu contraseña."),
-                    "delete",
-                    vec![dir],
-                );
-            } else {
-                show_error(win, &msg);
-            }
-        }
+    ui.path_entry.set_text(&file_display(&dir));
+    {
+        let s = state.borrow();
+        ui.back.set_sensitive(s.hist_pos > 0);
+        ui.fwd
+            .set_sensitive(s.hist_pos + 1 < s.history.len());
     }
+    let cancel = gio::Cancellable::new();
+    let gen = {
+        let mut s = state.borrow_mut();
+        if let Some(old) = s.list_cancel.take() {
+            old.cancel();
+        }
+        s.nav_gen = s.nav_gen.wrapping_add(1);
+        s.list_cancel = Some(cancel.clone());
+        s.nav_gen
+    };
+    let display = file_display(&dir);
+    ui.status.set_text(&format!("Cargando {display}…"));
+    let st = state.clone();
+    let ui_c = ui.clone();
+    let win_c = win.clone();
+    let dir_c = dir.clone();
+    let cancel_cb = cancel.clone();
+    ops::list_dir_async(&dir, &cancel, move |res| {
+        if cancel_cb.is_cancelled() {
+            return;
+        }
+        if st.borrow().nav_gen != gen {
+            return;
+        }
+        match res {
+            Ok(entries) => {
+                let selected_uris: HashSet<String> = (0..ui_c.selection.n_items())
+                    .filter(|&i| ui_c.selection.is_selected(i))
+                    .filter_map(|i| ui_c.selection.item(i))
+                    .filter_map(|o| o.downcast::<FileItem>().ok())
+                    .map(|fi| fi.uri())
+                    .collect();
+                let mut all = Vec::with_capacity(entries.len());
+                for e in entries {
+                    let size_text = if e.is_dir {
+                        String::from("—")
+                    } else {
+                        ops::human_size(e.size)
+                    };
+                    all.push(CachedEntry {
+                        item: FileItem::new(
+                            &e.name,
+                            &e.file.uri(),
+                            &size_text,
+                            e.size,
+                            &ops::human_time(e.modified),
+                            e.modified,
+                            &e.perms,
+                            e.is_dir,
+                            e.hidden,
+                            e.icon,
+                        ),
+                    });
+                }
+                st.borrow_mut().store_all = all;
+                let vis = {
+                    let s = st.borrow();
+                    filtered_sorted(&s)
+                };
+                ui_c.store.remove_all();
+                ui_c.selection.unselect_all();
+                let mut sel_indices = Vec::new();
+                for (idx, c) in vis.iter().enumerate() {
+                    if selected_uris.contains(&c.item.uri()) {
+                        sel_indices.push(idx as u32);
+                    }
+                    ui_c.store.append(&c.item);
+                }
+                for idx in sel_indices {
+                    ui_c.selection.select_item(idx, false);
+                }
+                let ndir = vis.iter().filter(|c| c.item.is_dir()).count();
+                ui_c.status.set_text(&format!(
+                    "{}  ·  {} carpetas, {} archivos",
+                    file_display(&dir_c),
+                    ndir,
+                    vis.len() - ndir
+                ));
+            }
+            Err(e) => {
+                let msg = format!("No se pudo leer {}:\n{e}", file_display(&dir_c));
+                ui_c.status
+                    .set_text(&format!("Error al leer {}", file_display(&dir_c)));
+                show_error(&win_c, &msg);
+            }
+        }
+    });
 }
 
-fn selected_paths(sel: &gtk::MultiSelection) -> Vec<PathBuf> {
+fn selected_items(sel: &gtk::MultiSelection) -> Vec<SelectedItem> {
     let mut out = Vec::new();
     for i in 0..sel.n_items() {
         if sel.is_selected(i) {
             if let Some(o) = sel.item(i) {
                 if let Ok(fi) = o.downcast::<FileItem>() {
-                    out.push(PathBuf::from(fi.path()));
+                    out.push(SelectedItem {
+                        file: gio::File::for_uri(&fi.uri()),
+                        is_dir: fi.is_dir(),
+                    });
                 }
             }
         }
     }
     out
+}
+
+fn selected_files(sel: &gtk::MultiSelection) -> Vec<gio::File> {
+    selected_items(sel).into_iter().map(|i| i.file).collect()
+}
+
+fn set_clipboard_from_selection(
+    sel: &gtk::MultiSelection,
+    state: &Rc<RefCell<State>>,
+    cut: bool,
+) {
+    let files = selected_files(sel);
+    if files.is_empty() {
+        return;
+    }
+    let mut s = state.borrow_mut();
+    s.clipboard = files;
+    s.clipboard_cut = cut;
 }
 
 fn short_names(paths: &[PathBuf]) -> String {
@@ -566,47 +1312,57 @@ fn short_names(paths: &[PathBuf]) -> String {
 }
 
 fn trash_selection(
-    _state: &Rc<RefCell<State>>,
-    win: &adw::ApplicationWindow,
-    sel: &gtk::MultiSelection,
-) {
-    let paths = selected_paths(sel);
-    if paths.is_empty() {
-        return;
-    }
-    let failed = ops::trash_paths(&paths);
-    if failed.is_empty() {
-        return;
-    }
-    let perm: Vec<PathBuf> = failed
-        .iter()
-        .filter(|(_, m)| ops::is_permission_error(m))
-        .map(|(p, _)| p.clone())
-        .collect();
-    if !perm.is_empty() && perm.len() == failed.len() {
-        ask_admin(
-            win,
-            "Se necesita permiso de administrador",
-            &format!(
-                "Sin permiso para mover a la papelera:\n{}\n\n¿Borrar definitivamente como administrador?",
-                short_names(&perm)
-            ),
-            "delete",
-            perm,
-        );
-    } else {
-        show_error(win, "No se pudo mover a la papelera algunos archivos.");
-    }
-}
-
-fn delete_perm_selection(
-    _state: &Rc<RefCell<State>>,
     win: &adw::ApplicationWindow,
     sel: &gtk::MultiSelection,
     refresh: &Rc<dyn Fn()>,
 ) {
-    let paths = selected_paths(sel);
-    if paths.is_empty() {
+    let files = selected_files(sel);
+    if files.is_empty() {
+        return;
+    }
+    let win_c = win.clone();
+    let r = refresh.clone();
+    run_bg(
+        move || ops::trash_files(&files),
+        move |failed| {
+            if failed.is_empty() {
+                r();
+                return;
+            }
+            let perm: Vec<PathBuf> = failed
+                .iter()
+                .filter(|(_, m)| ops::is_permission_error(m))
+                .filter_map(|(f, _)| f.path())
+                .collect();
+            if !perm.is_empty() && perm.len() == failed.len() {
+                ask_admin(
+                    &win_c,
+                    "Se necesita permiso de administrador",
+                    &format!(
+                        "Sin permiso para mover a la papelera:\n{}\n\n¿Borrar definitivamente como administrador?",
+                        short_names(&perm)
+                    ),
+                    "delete",
+                    perm,
+                );
+            } else {
+                show_error(
+                    &win_c,
+                    &format!("No se pudo mover a la papelera:\n{}", failed[0].1),
+                );
+            }
+            r();
+        },
+    );
+}
+
+fn delete_perm_selection(
+    win: &adw::ApplicationWindow,
+    sel: &gtk::MultiSelection,
+    refresh: &Rc<dyn Fn()>,
+) {
+    let files = selected_files(sel);
+    if files.is_empty() {
         return;
     }
     let dlg = gtk::MessageDialog::new(
@@ -616,40 +1372,48 @@ fn delete_perm_selection(
         gtk::ButtonsType::OkCancel,
         &format!(
             "Se borrarán {} elementos. No se puede deshacer.\n¿Continuar?",
-            paths.len()
+            files.len()
         ),
     );
     let win_c = win.clone();
     let r = refresh.clone();
     dlg.connect_response(move |d, resp| {
         d.destroy();
-        if resp == gtk::ResponseType::Ok {
-            let failed = ops::delete_permanent(&paths);
-            if failed.is_empty() {
-                r();
-                return;
-            }
-            let perm: Vec<PathBuf> = failed
-                .iter()
-                .filter(|(_, m)| ops::is_permission_error(m))
-                .map(|(p, _)| p.clone())
-                .collect();
-            if !perm.is_empty() {
-                ask_admin(
-                    &win_c,
-                    "Se necesita permiso de administrador",
-                    &format!(
-                        "Sin permiso para borrar:\n{}\n\n¿Reintentar como administrador?",
-                        short_names(&perm)
-                    ),
-                    "delete",
-                    perm,
-                );
-                r();
-            } else {
-                show_error(&win_c, "No se pudo borrar.");
-            }
+        if resp != gtk::ResponseType::Ok {
+            return;
         }
+        let files_c = files.clone();
+        let win2 = win_c.clone();
+        let r2 = r.clone();
+        run_bg(
+            move || ops::delete_files(&files_c),
+            move |failed| {
+                if failed.is_empty() {
+                    r2();
+                    return;
+                }
+                let perm: Vec<PathBuf> = failed
+                    .iter()
+                    .filter(|(_, m)| ops::is_permission_error(m))
+                    .filter_map(|(f, _)| f.path())
+                    .collect();
+                if !perm.is_empty() && perm.len() == failed.len() {
+                    ask_admin(
+                        &win2,
+                        "Se necesita permiso de administrador",
+                        &format!(
+                            "Sin permiso para borrar:\n{}\n\n¿Reintentar como administrador?",
+                            short_names(&perm)
+                        ),
+                        "delete",
+                        perm,
+                    );
+                } else {
+                    show_error(&win2, &format!("No se pudo borrar:\n{}", failed[0].1));
+                }
+                r2();
+            },
+        );
     });
     dlg.show();
 }
@@ -708,102 +1472,483 @@ fn show_info(win: &adw::ApplicationWindow, msg: &str) {
     dlg.show();
 }
 
-fn show_props(win: &adw::ApplicationWindow, paths: &[PathBuf]) {
-    if paths.len() != 1 {
+fn show_props(win: &adw::ApplicationWindow, file: &gio::File) {
+    if let Some(p) = file.path() {
+        let body = match std::fs::symlink_metadata(&p) {
+            Ok(m) => {
+                let kind = if m.file_type().is_symlink() {
+                    "enlace simbólico"
+                } else if m.is_dir() {
+                    "carpeta"
+                } else {
+                    "archivo"
+                };
+                format!(
+                    "Nombre: {}\nTipo: {kind}\nTamaño: {}\nRuta: {}",
+                    p.file_name().unwrap_or_default().to_string_lossy(),
+                    ops::human_size(m.len() as i64),
+                    p.display()
+                )
+            }
+            Err(e) => format!("No se pudo leer: {e}"),
+        };
+        show_props_dialog(win, &body);
         return;
     }
-    let p = &paths[0];
-    let body = match std::fs::symlink_metadata(p) {
-        Ok(m) => {
-            let kind = if m.file_type().is_symlink() {
-                "enlace simbólico"
-            } else if m.is_dir() {
-                "carpeta"
-            } else {
-                "archivo"
+    let win_c = win.clone();
+    let file_c = file.clone();
+    file.query_info_async(
+        "standard::name,standard::type,standard::size",
+        gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+        glib::Priority::DEFAULT,
+        None::<&gio::Cancellable>,
+        move |res| {
+            let body = match res {
+                Ok(info) => {
+                    let kind = if info.file_type() == gio::FileType::Directory {
+                        "carpeta"
+                    } else {
+                        "archivo"
+                    };
+                    format!(
+                        "Nombre: {}\nTipo: {kind}\nTamaño: {}\nRuta: {}",
+                        info.display_name(),
+                        ops::human_size(info.size()),
+                        file_c.uri()
+                    )
+                }
+                Err(e) => format!("No se pudo leer: {e}"),
             };
-            format!(
-                "Nombre: {}\nTipo: {kind}\nTamaño: {}\nRuta: {}",
-                p.file_name().unwrap_or_default().to_string_lossy(),
-                ops::human_size(m.len() as i64),
-                p.display()
-            )
-        }
-        Err(e) => format!("No se pudo leer: {e}"),
-    };
+            show_props_dialog(&win_c, &body);
+        },
+    );
+}
+
+fn show_props_dialog(win: &adw::ApplicationWindow, body: &str) {
     let dlg = gtk::MessageDialog::new(
         Some(win),
         gtk::DialogFlags::MODAL,
         gtk::MessageType::Info,
         gtk::ButtonsType::Close,
-        &body,
+        body,
     );
     dlg.set_title(Some("Propiedades"));
     dlg.connect_response(|d, _| d.destroy());
     dlg.show();
 }
 
-fn build_sidebar(state: Rc<RefCell<State>>) -> gtk::Widget {
-    let places = sidebar_places();
-    let list = gtk::ListBox::new();
-    list.set_selection_mode(gtk::SelectionMode::None);
-    for (label, _) in &places {
-        let row = gtk::ListBoxRow::new();
-        let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        b.set_margin_start(10);
-        b.set_margin_end(10);
-        b.set_margin_top(6);
-        b.set_margin_bottom(6);
-        b.append(&gtk::Image::from_icon_name(icon_for(label)));
-        let l = gtk::Label::new(Some(label));
-        l.set_halign(gtk::Align::Start);
-        l.set_hexpand(true);
-        b.append(&l);
-        row.set_child(Some(&b));
-        list.append(&row);
-    }
-    let sw = gtk::ScrolledWindow::builder().width_request(190).build();
-    sw.set_child(Some(&list));
-    let st = state.clone();
-    let paths: Rc<Vec<String>> = Rc::new(places.into_iter().map(|(_, p)| p).collect());
-    list.connect_row_activated(move |_, row| {
-        let idx = row.index() as usize;
-        if let Some(p) = paths.get(idx) {
-            let pb = PathBuf::from(p);
-            if pb.is_dir() {
-                navigate_to(&st, pb);
-            }
+fn xdg_dir(dir: glib::UserDirectory, fallback: &str) -> Option<PathBuf> {
+    if let Some(p) = glib::user_special_dir(dir) {
+        if p.is_dir() {
+            return Some(p);
         }
-    });
-    sw.upcast()
-}
-
-fn icon_for(label: &str) -> &str {
-    match label {
-        "Inicio" => "go-home-symbolic",
-        "Documentos" => "folder-documents-symbolic",
-        "Descargas" => "folder-download-symbolic",
-        "Raíz /" => "drive-harddisk-symbolic",
-        _ => "folder-symbolic",
+        return None;
+    }
+    let p = home_dir().join(fallback);
+    if p.is_dir() {
+        Some(p)
+    } else {
+        None
     }
 }
 
-fn sidebar_places() -> Vec<(&'static str, String)> {
-    let h = home_dir().display().to_string();
-    vec![
-        ("Inicio", h.clone()),
-        ("Documentos", format!("{h}/Documentos")),
-        ("Descargas", format!("{h}/Descargas")),
-        ("Raíz /", String::from("/")),
-        ("/etc", String::from("/etc")),
-        ("/usr", String::from("/usr")),
-        ("/var/log", String::from("/var/log")),
-    ]
+fn add_sidebar_row(
+    sidebar: &Sidebar,
+    icon_name: &str,
+    label: &str,
+    file: gio::File,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+    win: &adw::ApplicationWindow,
+    network_uri: Option<String>,
+) {
+    let row = gtk::ListBoxRow::new();
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    b.set_margin_start(10);
+    b.set_margin_end(10);
+    b.set_margin_top(6);
+    b.set_margin_bottom(6);
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(18);
+    b.append(&icon);
+    let l = gtk::Label::new(Some(label));
+    l.set_halign(gtk::Align::Start);
+    l.set_hexpand(true);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    b.append(&l);
+    row.set_child(Some(&b));
+    let st = state.clone();
+    let r = refresh.clone();
+    let win_c = win.clone();
+    let file_click = file.clone();
+    let gesture = gtk::GestureClick::builder().button(1).build();
+    gesture.connect_released(move |_, _, _, _| {
+        let st2 = st.clone();
+        let r2 = r.clone();
+        open_location(file_click.clone(), &win_c, move |f| {
+            navigate_to(&st2, f);
+            r2();
+        });
+    });
+    row.add_controller(gesture);
+    if let Some(uri) = network_uri {
+        let sb = sidebar.clone();
+        let st = state.clone();
+        let r = refresh.clone();
+        let win_c = win.clone();
+        let label_c = label.to_string();
+        let pop_uri = uri.clone();
+        let file_c = file.clone();
+        let pop_gesture = gtk::GestureClick::builder().button(3).build();
+        pop_gesture.connect_pressed(move |g, _, x, y| {
+            let Some(w) = g.widget() else {
+                return;
+            };
+            let pop = gtk::Popover::new();
+            pop.set_parent(&w);
+            pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            let vb = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            vb.set_margin_start(4);
+            vb.set_margin_end(4);
+            vb.set_margin_top(4);
+            vb.set_margin_bottom(4);
+            let open_b = gtk::Button::with_label("Abrir");
+            {
+                let pop_c = pop.clone();
+                let file_o = file_c.clone();
+                let st_o = st.clone();
+                let r_o = r.clone();
+                let win_o = win_c.clone();
+                open_b.connect_clicked(move |_| {
+                    pop_c.popdown();
+                    let st2 = st_o.clone();
+                    let r2 = r_o.clone();
+                    open_location(file_o.clone(), &win_o, move |f| {
+                        navigate_to(&st2, f);
+                        r2();
+                    });
+                });
+            }
+            vb.append(&open_b);
+            let lbl = gtk::Label::new(Some(&label_c));
+            lbl.set_margin_top(4);
+            lbl.set_margin_bottom(4);
+            lbl.add_css_class("dim-label");
+            vb.append(&lbl);
+            let remove_b = gtk::Button::with_label("Quitar de Red");
+            {
+                let pop_c = pop.clone();
+                let uri_c = pop_uri.clone();
+                let sb_c = sb.clone();
+                let st_r = st.clone();
+                let r_r = r.clone();
+                let win_r = win_c.clone();
+                remove_b.connect_clicked(move |_| {
+                    pop_c.popdown();
+                    remove_network_location(&st_r, &uri_c, &sb_c, &r_r, &win_r);
+                });
+            }
+            vb.append(&remove_b);
+            pop.set_child(Some(&vb));
+            pop.popup();
+        });
+        row.add_controller(pop_gesture);
+    }
+    sidebar.list.append(&row);
 }
 
-fn list_factory() -> gtk::SignalListItemFactory {
+fn populate_sidebar(
+    sidebar: &Sidebar,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+    win: &adw::ApplicationWindow,
+) {
+    while let Some(child) = sidebar.list.first_child() {
+        sidebar.list.remove(&child);
+    }
+    let home = home_dir();
+    add_sidebar_row(
+        sidebar,
+        "go-home-symbolic",
+        "Inicio",
+        gio::File::for_path(home.clone()),
+        state,
+        refresh,
+        win,
+        None,
+    );
+    if let Some(p) = xdg_dir(glib::UserDirectory::Documents, "Documentos") {
+        add_sidebar_row(
+            sidebar,
+            "folder-documents-symbolic",
+            "Documentos",
+            gio::File::for_path(p),
+            state,
+            refresh,
+            win,
+            None,
+        );
+    }
+    if let Some(p) = xdg_dir(glib::UserDirectory::Downloads, "Descargas") {
+        add_sidebar_row(
+            sidebar,
+            "folder-download-symbolic",
+            "Descargas",
+            gio::File::for_path(p),
+            state,
+            refresh,
+            win,
+            None,
+        );
+    }
+    add_sidebar_row(
+        sidebar,
+        "user-trash-symbolic",
+        "Papelera",
+        gio::File::for_uri("trash:///"),
+        state,
+        refresh,
+        win,
+        None,
+    );
+
+    let network = current_network_uris(state);
+    if !network.is_empty() {
+        let header = gtk::ListBoxRow::new();
+        header.set_activatable(false);
+        header.set_selectable(false);
+        let l = gtk::Label::new(Some("Red"));
+        l.set_halign(gtk::Align::Start);
+        l.set_margin_start(12);
+        l.set_margin_top(10);
+        l.set_margin_bottom(4);
+        l.add_css_class("dim-label");
+        header.set_child(Some(&l));
+        sidebar.list.append(&header);
+        for uri in network {
+            add_sidebar_row(
+                sidebar,
+                "network-workgroup-symbolic",
+                &network_label(&uri),
+                gio::File::for_uri(&uri),
+                state,
+                refresh,
+                win,
+                Some(uri),
+            );
+        }
+    }
+}
+
+fn remove_network_location(
+    state: &Rc<RefCell<State>>,
+    uri: &str,
+    sidebar: &Sidebar,
+    refresh: &Rc<dyn Fn()>,
+    win: &adw::ApplicationWindow,
+) {
+    {
+        let mut s = state.borrow_mut();
+        s.network.retain(|u| u != uri);
+        save_network_locations(&s.network);
+    }
+    let base = uri.trim_end_matches('/');
+    let cur = state.borrow().current.uri().to_string();
+    if cur == base || cur.starts_with(&format!("{base}/")) {
+        navigate_to(state, gio::File::for_path(home_dir()));
+        refresh();
+    }
+    match find_mount_for_uri(uri) {
+        Some(m) => {
+            let op = gtk::MountOperation::new(Some(win));
+            let sb = sidebar.clone();
+            let st = state.clone();
+            let r = refresh.clone();
+            let win_c = win.clone();
+            let uri_c = uri.to_string();
+            m.unmount_with_operation(
+                gio::MountUnmountFlags::NONE,
+                Some(&op),
+                None::<&gio::Cancellable>,
+                move |res| {
+                    if let Err(e) = res {
+                        show_error(&win_c, &format!("No se pudo desconectar {uri_c}:\n{e}"));
+                    }
+                    populate_sidebar(&sb, &st, &r, &win_c);
+                    r();
+                },
+            );
+        }
+        None => {
+            populate_sidebar(sidebar, state, refresh, win);
+            refresh();
+        }
+    }
+}
+
+fn attach_drop_target(
+    widget: &impl IsA<gtk::Widget>,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+    win: &adw::ApplicationWindow,
+) {
+    let drop = gtk::DropTarget::new(
+        gdk::FileList::static_type(),
+        gdk::DragAction::COPY | gdk::DragAction::MOVE,
+    );
+    let st = state.clone();
+    let r = refresh.clone();
+    let w = win.clone();
+    drop.connect_drop(move |_, value, _, _| {
+        let Some(list) = value.get::<gdk::FileList>().ok() else {
+            return false;
+        };
+        let files = list.files();
+        if files.is_empty() {
+            return false;
+        }
+        let dest = st.borrow().current.clone();
+        start_transfer(files, dest, false, &w, &st, &r);
+        true
+    });
+    widget.add_controller(drop);
+}
+
+fn toggle_hidden(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>, save: &Rc<dyn Fn()>) -> bool {
+    let next = {
+        let mut s = state.borrow_mut();
+        let n = !s.show_hidden;
+        s.show_hidden = n;
+        n
+    };
+    refresh();
+    save();
+    next
+}
+
+fn prompt_connect_network(
+    win: &adw::ApplicationWindow,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+    sidebar: &Sidebar,
+) {
+    let dlg = gtk::Dialog::with_buttons(
+        Some("Conectar a servidor"),
+        Some(win),
+        gtk::DialogFlags::MODAL,
+        &[
+            ("Cancelar", gtk::ResponseType::Cancel),
+            ("Conectar", gtk::ResponseType::Accept),
+        ],
+    );
+    let content = dlg.content_area();
+    let grid = gtk::Grid::builder()
+        .row_spacing(8)
+        .column_spacing(8)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(12)
+        .margin_bottom(12)
+        .build();
+
+    let proto = gtk::ComboBoxText::new();
+    proto.append_text("SMB / CIFS");
+    proto.append_text("FTP");
+    proto.append_text("SFTP");
+    proto.set_active(Some(0));
+
+    let host = gtk::Entry::new();
+    host.set_placeholder_text(Some("servidor (ej. 192.168.1.10 o nas.local)"));
+    host.set_hexpand(true);
+
+    let share = gtk::Entry::new();
+    share.set_placeholder_text(Some("recurso o carpeta (ej. public)"));
+    share.set_hexpand(true);
+
+    let user = gtk::Entry::new();
+    user.set_placeholder_text(Some("usuario (opcional)"));
+    user.set_hexpand(true);
+
+    grid.attach(&gtk::Label::new(Some("Protocolo")), 0, 0, 1, 1);
+    grid.attach(&proto, 1, 0, 1, 1);
+    grid.attach(&gtk::Label::new(Some("Servidor")), 0, 1, 1, 1);
+    grid.attach(&host, 1, 1, 1, 1);
+    grid.attach(&gtk::Label::new(Some("Recurso")), 0, 2, 1, 1);
+    grid.attach(&share, 1, 2, 1, 1);
+    grid.attach(&gtk::Label::new(Some("Usuario")), 0, 3, 1, 1);
+    grid.attach(&user, 1, 3, 1, 1);
+    grid.set_hexpand(true);
+    content.append(&grid);
+
+    host.connect_activate({
+        let dlg = dlg.clone();
+        move |_| dlg.response(gtk::ResponseType::Accept)
+    });
+
+    let st = state.clone();
+    let win_c = win.clone();
+    let r = refresh.clone();
+    let sidebar_c = sidebar.clone();
+    let host_c = host.clone();
+    let share_c = share.clone();
+    let user_c = user.clone();
+    let proto_c = proto.clone();
+
+    dlg.connect_response(move |d, resp| {
+        if resp != gtk::ResponseType::Accept {
+            d.destroy();
+            return;
+        }
+        let scheme = match proto_c.active().unwrap_or(0) {
+            0 => "smb",
+            1 => "ftp",
+            _ => "sftp",
+        };
+        let host_txt = host_c.text().trim().to_string();
+        if host_txt.is_empty() {
+            show_error(&win_c, "Falta el servidor.");
+            return;
+        }
+        let user_txt = user_c.text().trim().to_string();
+        let share_txt = share_c.text().trim().trim_matches('/').to_string();
+
+        let mut uri = format!("{scheme}://");
+        if !user_txt.is_empty() {
+            uri.push_str(&encode_uri_part(&user_txt));
+            uri.push('@');
+        }
+        uri.push_str(&encode_uri_part(&host_txt));
+        if !share_txt.is_empty() {
+            let parts: Vec<String> = share_txt.split('/').map(encode_uri_part).collect();
+            uri.push('/');
+            uri.push_str(&parts.join("/"));
+        }
+        d.destroy();
+
+        let file = gio::File::for_uri(&uri);
+        let st2 = st.clone();
+        let r2 = r.clone();
+        let win2 = win_c.clone();
+        let sidebar2 = sidebar_c.clone();
+        open_location(file, &win_c, move |f| {
+            {
+                let mut s = st2.borrow_mut();
+                if !s.network.iter().any(|u| u == &uri) {
+                    s.network.push(uri.clone());
+                }
+                save_network_locations(&s.network);
+            }
+            populate_sidebar(&sidebar2, &st2, &r2, &win2);
+            navigate_to(&st2, f);
+            r2();
+        });
+    });
+    dlg.show();
+}
+
+fn list_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
     let f = gtk::SignalListItemFactory::new();
-    f.connect_setup(|_, obj| {
+    f.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.set_margin_start(8);
@@ -811,7 +1956,7 @@ fn list_factory() -> gtk::SignalListItemFactory {
         row.set_margin_top(4);
         row.set_margin_bottom(4);
         let icon = gtk::Image::new();
-        icon.set_pixel_size(24);
+        icon.set_pixel_size(32);
         let name = gtk::Label::new(None);
         name.set_halign(gtk::Align::Start);
         name.set_hexpand(true);
@@ -831,6 +1976,29 @@ fn list_factory() -> gtk::SignalListItemFactory {
         row.append(&size);
         row.append(&modified);
         row.append(&perms);
+
+        let item_c = item.clone();
+        let sel_c = selection.clone();
+        let drag = gtk::DragSource::builder()
+            .actions(gdk::DragAction::COPY | gdk::DragAction::MOVE)
+            .build();
+        drag.connect_prepare(move |_, _, _| {
+            let fi = item_c.item().and_downcast::<FileItem>()?;
+            let files = if sel_c.is_selected(item_c.position()) {
+                let v = selected_files(&sel_c);
+                if v.is_empty() {
+                    vec![gio::File::for_uri(&fi.uri())]
+                } else {
+                    v
+                }
+            } else {
+                vec![gio::File::for_uri(&fi.uri())]
+            };
+            let list = gdk::FileList::from_array(&files);
+            Some(gdk::ContentProvider::for_value(&list.to_value()))
+        });
+        row.add_controller(drag);
+
         item.set_child(Some(&row));
     });
     f.connect_bind(|_, obj| {
@@ -863,9 +2031,9 @@ fn list_factory() -> gtk::SignalListItemFactory {
     f
 }
 
-fn grid_factory() -> gtk::SignalListItemFactory {
+fn grid_factory(selection: gtk::MultiSelection) -> gtk::SignalListItemFactory {
     let f = gtk::SignalListItemFactory::new();
-    f.connect_setup(|_, obj| {
+    f.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let b = gtk::Box::new(gtk::Orientation::Vertical, 4);
         b.set_margin_start(8);
@@ -873,7 +2041,7 @@ fn grid_factory() -> gtk::SignalListItemFactory {
         b.set_margin_top(8);
         b.set_margin_bottom(8);
         let icon = gtk::Image::new();
-        icon.set_pixel_size(48);
+        icon.set_pixel_size(64);
         let name = gtk::Label::new(None);
         name.set_wrap(true);
         name.set_max_width_chars(14);
@@ -881,6 +2049,29 @@ fn grid_factory() -> gtk::SignalListItemFactory {
         name.set_justify(gtk::Justification::Center);
         b.append(&icon);
         b.append(&name);
+
+        let item_c = item.clone();
+        let sel_c = selection.clone();
+        let drag = gtk::DragSource::builder()
+            .actions(gdk::DragAction::COPY | gdk::DragAction::MOVE)
+            .build();
+        drag.connect_prepare(move |_, _, _| {
+            let fi = item_c.item().and_downcast::<FileItem>()?;
+            let files = if sel_c.is_selected(item_c.position()) {
+                let v = selected_files(&sel_c);
+                if v.is_empty() {
+                    vec![gio::File::for_uri(&fi.uri())]
+                } else {
+                    v
+                }
+            } else {
+                vec![gio::File::for_uri(&fi.uri())]
+            };
+            let list = gdk::FileList::from_array(&files);
+            Some(gdk::ContentProvider::for_value(&list.to_value()))
+        });
+        b.add_controller(drag);
+
         item.set_child(Some(&b));
     });
     f.connect_bind(|_, obj| {
@@ -910,10 +2101,10 @@ fn show_context_menu(
     x: f64,
     y: f64,
 ) {
-    let paths = selected_paths(sel);
+    let items = selected_items(sel);
     let pop = gtk::Popover::new();
     pop.set_parent(parent);
-    pop.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
     let vb = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vb.set_margin_start(4);
     vb.set_margin_end(4);
@@ -931,69 +2122,66 @@ fn show_context_menu(
         vb.append(&b);
     };
 
-    if paths.len() == 1 {
+    if items.len() == 1 {
         let st = state.clone();
         let win_c = win.clone();
         let r = refresh.clone();
-        let p = paths[0].clone();
+        let it = items[0].clone();
         add_btn(
             "Abrir",
             Box::new(move || {
-                if p.is_dir() {
-                    navigate_to(&st, p.clone());
-                    r();
-                } else if let Err(e) = ops::open_with_default(&p) {
+                if it.is_dir {
+                    let st2 = st.clone();
+                    let r2 = r.clone();
+                    open_location(it.file.clone(), &win_c, move |file| {
+                        navigate_to(&st2, file);
+                        r2();
+                    });
+                } else if let Err(e) = ops::open_file(&it.file) {
                     show_error(&win_c, &format!("No se pudo abrir:\n{e:#}"));
                 }
             }),
         );
-        let st = state.clone();
         let win_c = win.clone();
         let r = refresh.clone();
-        let p = paths[0].clone();
+        let it = items[0].clone();
         add_btn(
             "Renombrar…",
-            Box::new(move || prompt_rename(&st, &win_c, &p, &r)),
+            Box::new(move || prompt_rename(&win_c, &it.file, &r)),
         );
     }
-    if !paths.is_empty() {
+    if !items.is_empty() {
         let st = state.clone();
-        let p = paths.clone();
+        let sel_c = sel.clone();
         add_btn(
             "Copiar",
-            Box::new(move || {
-                st.borrow_mut().clipboard = p.clone();
-                st.borrow_mut().clipboard_cut = false;
-            }),
+            Box::new(move || set_clipboard_from_selection(&sel_c, &st, false)),
         );
         let st = state.clone();
-        let p = paths.clone();
+        let sel_c = sel.clone();
         add_btn(
             "Cortar",
-            Box::new(move || {
-                st.borrow_mut().clipboard = p.clone();
-                st.borrow_mut().clipboard_cut = true;
-            }),
+            Box::new(move || set_clipboard_from_selection(&sel_c, &st, true)),
         );
-        let st = state.clone();
         let win_c = win.clone();
         let sel_c = sel.clone();
+        let r = refresh.clone();
         add_btn(
             "Mover a la papelera",
-            Box::new(move || trash_selection(&st, &win_c, &sel_c)),
+            Box::new(move || trash_selection(&win_c, &sel_c, &r)),
         );
-        let st = state.clone();
         let win_c = win.clone();
-        let r = refresh.clone();
         let sel_c = sel.clone();
+        let r = refresh.clone();
         add_btn(
             "Borrar definitivamente…",
-            Box::new(move || delete_perm_selection(&st, &win_c, &sel_c, &r)),
+            Box::new(move || delete_perm_selection(&win_c, &sel_c, &r)),
         );
         let win_c = win.clone();
+        let f = items[0].file.clone();
         add_btn(
             "Propiedades",
-            Box::new(move || show_props(&win_c, &paths)),
+            Box::new(move || show_props(&win_c, &f)),
         );
     } else {
         let st = state.clone();
@@ -1001,7 +2189,7 @@ fn show_context_menu(
         let r = refresh.clone();
         add_btn(
             "Pegar",
-            Box::new(move || do_paste(&st, &win_c, &r)),
+            Box::new(move || start_paste(&st, &win_c, &r)),
         );
         let st = state.clone();
         let win_c = win.clone();
@@ -1015,63 +2203,186 @@ fn show_context_menu(
     pop.popup();
 }
 
-fn do_paste(state: &Rc<RefCell<State>>, win: &adw::ApplicationWindow, refresh: &Rc<dyn Fn()>) {
-    let (cb, cut, dest) = {
+fn start_paste(state: &Rc<RefCell<State>>, win: &adw::ApplicationWindow, refresh: &Rc<dyn Fn()>) {
+    let (clip, cut, dest) = {
         let s = state.borrow();
         (s.clipboard.clone(), s.clipboard_cut, s.current.clone())
     };
-    if cb.is_empty() {
+    if clip.is_empty() {
         return;
     }
-    let op = if cut { "move" } else { "copy" };
-    let mut failed: Vec<(PathBuf, String)> = Vec::new();
-    if cut {
-        for src in &cb {
-            let target = dest.join(src.file_name().unwrap_or_default());
-            if let Err(e) = std::fs::rename(src, &target) {
-                failed.push((src.clone(), e.to_string()));
+    start_transfer(clip, dest, cut, win, state, refresh);
+}
+
+fn prompt_conflict(
+    win: &adw::ApplicationWindow,
+    count: usize,
+    cb: impl FnOnce(ops::ConflictPolicy) + 'static,
+) {
+    let dlg = gtk::Dialog::with_buttons(
+        Some("Archivos existentes"),
+        Some(win),
+        gtk::DialogFlags::MODAL,
+        &[
+            ("Cancelar", gtk::ResponseType::Cancel),
+            ("Omitir existentes", gtk::ResponseType::No),
+            ("Renombrar", gtk::ResponseType::Apply),
+            ("Reemplazar", gtk::ResponseType::Yes),
+        ],
+    );
+    let lbl = gtk::Label::new(Some(&format!(
+        "Hay {count} elementos que ya existen en el destino.\n¿Qué quieres hacer?"
+    )));
+    lbl.set_margin_start(16);
+    lbl.set_margin_end(16);
+    lbl.set_margin_top(16);
+    lbl.set_margin_bottom(8);
+    lbl.set_wrap(true);
+    dlg.content_area().append(&lbl);
+    let cb: Rc<RefCell<Option<Box<dyn FnOnce(ops::ConflictPolicy)>>>> =
+        Rc::new(RefCell::new(Some(Box::new(cb))));
+    dlg.connect_response(move |d, resp| {
+        d.destroy();
+        let policy = match resp {
+            gtk::ResponseType::Yes => Some(ops::ConflictPolicy::Overwrite),
+            gtk::ResponseType::No => Some(ops::ConflictPolicy::Skip),
+            gtk::ResponseType::Apply => Some(ops::ConflictPolicy::Rename),
+            _ => None,
+        };
+        if let Some(p) = policy {
+            if let Some(f) = cb.borrow_mut().take() {
+                f(p);
             }
         }
-    } else {
-        for src in &cb {
-            let target = dest.join(src.file_name().unwrap_or_default());
-            if let Err(e) = copy_recursive(src, &target) {
-                failed.push((src.clone(), e.to_string()));
-            }
-        }
-    }
-    if failed.is_empty() {
-        if cut {
-            state.borrow_mut().clipboard.clear();
-        }
-        refresh();
+    });
+    dlg.show();
+}
+
+fn start_transfer(
+    files: Vec<gio::File>,
+    dest: gio::File,
+    cut: bool,
+    win: &adw::ApplicationWindow,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+) {
+    if files.is_empty() {
         return;
     }
-    let perm: Vec<PathBuf> = failed
-        .iter()
-        .filter(|(_, m)| ops::is_permission_error(m))
-        .map(|(p, _)| p.clone())
-        .collect();
-    if !perm.is_empty() {
-        let mut v = perm;
-        v.push(dest);
-        ask_admin(
-            win,
-            "Se necesita permiso de administrador",
-            "Sin permiso para pegar aquí.\n\n¿Reintentar como administrador?",
-            op,
-            v,
-        );
-        refresh();
-    } else {
-        show_error(win, "No se pudo pegar.");
-    }
+    let files_c = files.clone();
+    let dest_c = dest.clone();
+    let win_c = win.clone();
+    let st = state.clone();
+    let r = refresh.clone();
+    run_bg(
+        move || {
+            let mut count = 0usize;
+            for f in &files_c {
+                if let Some(name) = f.basename() {
+                    if dest_c
+                        .child(&name)
+                        .query_exists(None::<&gio::Cancellable>)
+                    {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        },
+        move |conflicts| {
+            if conflicts == 0 {
+                perform_transfer(
+                    files,
+                    dest,
+                    cut,
+                    ops::ConflictPolicy::Overwrite,
+                    &win_c,
+                    &st,
+                    &r,
+                );
+            } else {
+                let win2 = win_c.clone();
+                let st2 = st.clone();
+                let r2 = r.clone();
+                let dest2 = dest.clone();
+                prompt_conflict(&win_c, conflicts, move |policy| {
+                    perform_transfer(files, dest2, cut, policy, &win2, &st2, &r2);
+                });
+            }
+        },
+    );
+}
+
+fn perform_transfer(
+    files: Vec<gio::File>,
+    dest: gio::File,
+    cut: bool,
+    policy: ops::ConflictPolicy,
+    win: &adw::ApplicationWindow,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+) {
+    let files_c = files.clone();
+    let dest_c = dest.clone();
+    let win_c = win.clone();
+    let st = state.clone();
+    let r = refresh.clone();
+    run_bg(
+        move || {
+            let mut failed: Vec<(Option<PathBuf>, String)> = Vec::new();
+            for src in &files_c {
+                let res = if cut {
+                    ops::move_entry(src, &dest_c, policy)
+                } else {
+                    ops::copy_entry(src, &dest_c, policy)
+                };
+                if let Err(e) = res {
+                    failed.push((src.path(), e));
+                }
+            }
+            failed
+        },
+        move |failed| {
+            if failed.is_empty() {
+                if cut {
+                    st.borrow_mut().clipboard.clear();
+                }
+                r();
+                return;
+            }
+            let perm: Vec<PathBuf> = failed
+                .iter()
+                .filter(|(_, m)| ops::is_permission_error(m))
+                .filter_map(|(p, _)| p.clone())
+                .collect();
+            if !perm.is_empty() && perm.len() == failed.len() {
+                if let Some(dest_local) = dest.path() {
+                    let mut v = perm;
+                    v.push(dest_local);
+                    ask_admin(
+                        &win_c,
+                        "Se necesita permiso de administrador",
+                        "Sin permiso para completar la operación.\n\n¿Reintentar como administrador?",
+                        if cut { "move" } else { "copy" },
+                        v,
+                    );
+                } else {
+                    show_error(&win_c, &format!("No se pudo completar:\n{}", failed[0].1));
+                }
+            } else {
+                show_error(&win_c, &format!("No se pudo completar:\n{}", failed[0].1));
+            }
+            r();
+        },
+    );
 }
 
 fn add_actions(
     window: &adw::ApplicationWindow,
     state: &Rc<RefCell<State>>,
     refresh: &Rc<dyn Fn()>,
+    sidebar: &Sidebar,
+    save_cfg: &Rc<dyn Fn()>,
 ) {
     let mk = |name: &str| gio::SimpleAction::new(name, None);
 
@@ -1098,9 +2409,14 @@ fn add_actions(
         let st = state.clone();
         let win = window.clone();
         a_term.connect_activate(move |_, _| {
-            let d = st.borrow().current.clone();
-            if let Err(e) = ops::open_terminal_here(&d) {
-                show_error(&win, &format!("{e:#}"));
+            let current = st.borrow().current.clone();
+            match current.path() {
+                Some(d) => {
+                    if let Err(e) = ops::open_terminal_here(&d) {
+                        show_error(&win, &format!("{e:#}"));
+                    }
+                }
+                None => show_error(&win, "No se puede abrir una terminal en una ubicación de red."),
             }
         });
     }
@@ -1111,23 +2427,83 @@ fn add_actions(
         let st = state.clone();
         let win = window.clone();
         let r = refresh.clone();
-        a_paste.connect_activate(move |_, _| do_paste(&st, &win, &r));
+        a_paste.connect_activate(move |_, _| start_paste(&st, &win, &r));
     }
     window.add_action(&a_paste);
 
-    let hidden = gio::SimpleAction::new_stateful("toggle-hidden", None, &false.to_variant());
+    let a_connect = mk("connect-network");
+    {
+        let st = state.clone();
+        let win = window.clone();
+        let r = refresh.clone();
+        let sb = sidebar.clone();
+        a_connect.connect_activate(move |_, _| {
+            prompt_connect_network(&win, &st, &r, &sb);
+        });
+    }
+    window.add_action(&a_connect);
+
+    let initial_hidden = state.borrow().show_hidden;
+    let hidden = gio::SimpleAction::new_stateful(
+        "toggle-hidden",
+        None,
+        &initial_hidden.to_variant(),
+    );
     {
         let st = state.clone();
         let r = refresh.clone();
+        let save = save_cfg.clone();
         hidden.connect_activate(move |a, _| {
-            let cur = st.borrow().show_hidden;
-            let next = !cur;
-            st.borrow_mut().show_hidden = next;
+            let next = toggle_hidden(&st, &r, &save);
             a.set_state(&next.to_variant());
-            r();
         });
     }
     window.add_action(&hidden);
+
+    let add_sort = |name: &str, key: SortKey| {
+        let a = mk(name);
+        {
+            let st = state.clone();
+            let r = refresh.clone();
+            let save = save_cfg.clone();
+            a.connect_activate(move |_, _| {
+                st.borrow_mut().sort_key = key;
+                save();
+                r();
+            });
+        }
+        window.add_action(&a);
+    };
+    add_sort("sort-name", SortKey::Name);
+    add_sort("sort-size", SortKey::Size);
+    add_sort("sort-modified", SortKey::Modified);
+
+    let a_rev = mk("sort-reverse");
+    {
+        let st = state.clone();
+        let r = refresh.clone();
+        let save = save_cfg.clone();
+        a_rev.connect_activate(move |_, _| {
+            {
+                let mut s = st.borrow_mut();
+                s.sort_desc = !s.sort_desc;
+            }
+            save();
+            r();
+        });
+    }
+    window.add_action(&a_rev);
+}
+
+fn rename_selection(
+    win: &adw::ApplicationWindow,
+    sel: &gtk::MultiSelection,
+    refresh: &Rc<dyn Fn()>,
+) {
+    let files = selected_files(sel);
+    if files.len() == 1 {
+        prompt_rename(win, &files[0], refresh);
+    }
 }
 
 fn prompt_mkdir(state: &Rc<RefCell<State>>, win: &adw::ApplicationWindow, refresh: &Rc<dyn Fn()>) {
@@ -1135,20 +2511,40 @@ fn prompt_mkdir(state: &Rc<RefCell<State>>, win: &adw::ApplicationWindow, refres
     let win_c = win.clone();
     let r = refresh.clone();
     prompt_name(win, "Carpeta nueva", "Nombre de la carpeta:", "", move |name| {
-        let dest = st.borrow().current.join(&name);
-        match std::fs::create_dir(&dest) {
-            Ok(()) => r(),
-            Err(e) if ops::is_permission_error(&e.to_string()) => {
-                ask_admin(
-                    &win_c,
-                    "Se necesita permiso de administrador",
-                    "Sin permiso para crear la carpeta.\n\n¿Reintentar como administrador?",
-                    "mkdir",
-                    vec![dest],
-                );
-                r();
+        let current = st.borrow().current.clone();
+        match current.path() {
+            Some(local) => {
+                let dest = local.join(&name);
+                match std::fs::create_dir(&dest) {
+                    Ok(()) => r(),
+                    Err(e) if ops::is_permission_error(&e.to_string()) => {
+                        ask_admin(
+                            &win_c,
+                            "Se necesita permiso de administrador",
+                            "Sin permiso para crear la carpeta.\n\n¿Reintentar como administrador?",
+                            "mkdir",
+                            vec![dest],
+                        );
+                        r();
+                    }
+                    Err(e) => show_error(&win_c, &format!("No se pudo crear:\n{e}")),
+                }
             }
-            Err(e) => show_error(&win_c, &format!("No se pudo crear:\n{e}")),
+            None => {
+                let dest = current.child(&name);
+                let win2 = win_c.clone();
+                let r2 = r.clone();
+                run_bg(
+                    move || {
+                        dest.make_directory(None::<&gio::Cancellable>)
+                            .map_err(|e| e.to_string())
+                    },
+                    move |res| match res {
+                        Ok(()) => r2(),
+                        Err(e) => show_error(&win2, &format!("No se pudo crear:\n{e}")),
+                    },
+                );
+            }
         }
     });
 }
@@ -1158,62 +2554,98 @@ fn prompt_touch(state: &Rc<RefCell<State>>, win: &adw::ApplicationWindow, refres
     let win_c = win.clone();
     let r = refresh.clone();
     prompt_name(win, "Archivo nuevo", "Nombre del archivo:", "", move |name| {
-        let dest = st.borrow().current.join(&name);
-        match std::fs::write(&dest, b"") {
-            Ok(()) => r(),
-            Err(e) if ops::is_permission_error(&e.to_string()) => {
-                ask_admin(
-                    &win_c,
-                    "Se necesita permiso de administrador",
-                    "Sin permiso para crear el archivo.\n\n¿Reintentar como administrador?",
-                    "touch",
-                    vec![dest],
-                );
-                r();
+        let current = st.borrow().current.clone();
+        match current.path() {
+            Some(local) => {
+                let dest = local.join(&name);
+                match std::fs::write(&dest, b"") {
+                    Ok(()) => r(),
+                    Err(e) if ops::is_permission_error(&e.to_string()) => {
+                        ask_admin(
+                            &win_c,
+                            "Se necesita permiso de administrador",
+                            "Sin permiso para crear el archivo.\n\n¿Reintentar como administrador?",
+                            "touch",
+                            vec![dest],
+                        );
+                        r();
+                    }
+                    Err(e) => show_error(&win_c, &format!("No se pudo crear:\n{e}")),
+                }
             }
-            Err(e) => show_error(&win_c, &format!("No se pudo crear:\n{e}")),
+            None => {
+                let dest = current.child(&name);
+                let win2 = win_c.clone();
+                let r2 = r.clone();
+                run_bg(
+                    move || {
+                        let stream = dest
+                            .create(
+                                gio::FileCreateFlags::NONE,
+                                None::<&gio::Cancellable>,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        drop(stream);
+                        Ok(())
+                    },
+                    move |res: Result<(), String>| match res {
+                        Ok(()) => r2(),
+                        Err(e) => show_error(&win2, &format!("No se pudo crear:\n{e}")),
+                    },
+                );
+            }
         }
     });
 }
 
 fn prompt_rename(
-    _state: &Rc<RefCell<State>>,
     win: &adw::ApplicationWindow,
-    path: &Path,
+    file: &gio::File,
     refresh: &Rc<dyn Fn()>,
 ) {
-    let current = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
+    let current = file
+        .basename()
+        .map(|b| b.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let win_c = win.clone();
     let r = refresh.clone();
-    let src = path.to_path_buf();
+    let f = file.clone();
+    let old_local = file.path();
     prompt_name(
         win,
         "Renombrar",
         "Nuevo nombre:",
         &current,
         move |name| {
-            let dest = src
-                .parent()
-                .unwrap_or(Path::new("/"))
-                .join(&name);
-            match std::fs::rename(&src, &dest) {
-                Ok(()) => r(),
-                Err(e) if ops::is_permission_error(&e.to_string()) => {
-                    ask_admin(
-                        &win_c,
-                        "Se necesita permiso de administrador",
-                        "Sin permiso para renombrar.\n\n¿Reintentar como administrador?",
-                        "rename",
-                        vec![src.clone(), dest],
-                    );
-                    r();
-                }
-                Err(e) => show_error(&win_c, &format!("No se pudo renombrar:\n{e}")),
-            }
+            let new_local = old_local
+                .as_ref()
+                .map(|p| p.parent().unwrap_or(Path::new("/")).join(&name));
+            let f2 = f.clone();
+            let f_show = f.clone();
+            let name2 = name.clone();
+            let win2 = win_c.clone();
+            let r2 = r.clone();
+            run_bg(
+                move || ops::rename_file(&f2, &name2),
+                move |res| match res {
+                    Ok(()) => r2(),
+                    Err(e) if ops::is_permission_error(&e) => {
+                        if let (Some(src), Some(dst)) = (f_show.path(), new_local) {
+                            ask_admin(
+                                &win2,
+                                "Se necesita permiso de administrador",
+                                "Sin permiso para renombrar.\n\n¿Reintentar como administrador?",
+                                "rename",
+                                vec![src, dst],
+                            );
+                            r2();
+                        } else {
+                            show_error(&win2, &format!("No se pudo renombrar:\n{e}"));
+                        }
+                    }
+                    Err(e) => show_error(&win2, &format!("No se pudo renombrar:\n{e}")),
+                },
+            );
         },
     );
 }
@@ -1265,4 +2697,47 @@ fn prompt_name<F>(
         }
     });
     dlg.show();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uri_encoding() {
+        assert_eq!(encode_uri_part("mi carpeta"), "mi%20carpeta");
+        assert_eq!(encode_uri_part("usuario@host"), "usuario%40host");
+        assert_eq!(encode_uri_part("nas.local:445"), "nas.local:445");
+    }
+
+    #[test]
+    fn network_labels() {
+        assert_eq!(network_label("smb://nas/public/"), "nas/public");
+        assert_eq!(network_label("ftp://192.168.1.5"), "192.168.1.5");
+        assert!(is_network_uri("smb://nas/share"));
+        assert!(is_network_uri("ftp://host/dir"));
+        assert!(is_network_uri("sftp://host"));
+        assert!(!is_network_uri("file:///home"));
+    }
+
+    #[test]
+    fn priv_op_validation() {
+        assert!(validate_priv_op("delete", &[PathBuf::from("/")]).is_err());
+        assert!(validate_priv_op("delete", &[PathBuf::from("/home")]).is_err());
+        assert!(validate_priv_op("delete", &[PathBuf::from("/home/user/x")]).is_ok());
+        assert!(validate_priv_op("delete", &[PathBuf::from("relativo")]).is_err());
+        assert!(validate_priv_op("delete", &[PathBuf::from("/home/user/../../etc")]).is_err());
+        assert!(validate_priv_op("mkdir", &[]).is_err());
+        assert!(validate_priv_op("rename", &[PathBuf::from("/a")]).is_err());
+        assert!(validate_priv_op("rename", &[PathBuf::from("/a"), PathBuf::from("/b")]).is_ok());
+        assert!(validate_priv_op("unknown", &[PathBuf::from("/a")]).is_err());
+    }
+
+    #[test]
+    fn location_parsing() {
+        let remote = location_from_text("smb://nas/public");
+        assert_eq!(remote.uri().trim_end_matches('/'), "smb://nas/public");
+        let local = location_from_text("/tmp");
+        assert_eq!(local.path(), Some(PathBuf::from("/tmp")));
+    }
 }
