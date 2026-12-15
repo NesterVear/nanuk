@@ -1,0 +1,89 @@
+use std::cell::RefCell;
+
+use gtk::{gio, glib};
+use gtk::glib::subclass::prelude::*;
+
+mod imp {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct FileItem {
+        pub name: RefCell<String>,
+        pub path: RefCell<String>,
+        pub size_text: RefCell<String>,
+        pub size_bytes: RefCell<i64>,
+        pub modified: RefCell<String>,
+        pub perms: RefCell<String>,
+        pub is_dir: RefCell<bool>,
+        pub hidden: RefCell<bool>,
+        pub icon: RefCell<Option<gio::Icon>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for FileItem {
+        const NAME: &'static str = "NanukFilesItem";
+        type Type = super::FileItem;
+    }
+
+    impl ObjectImpl for FileItem {}
+}
+
+glib::wrapper! {
+    pub struct FileItem(ObjectSubclass<imp::FileItem>);
+}
+
+impl FileItem {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        name: &str,
+        path: &str,
+        size_text: &str,
+        size_bytes: i64,
+        modified: &str,
+        perms: &str,
+        is_dir: bool,
+        hidden: bool,
+        icon: Option<gio::Icon>,
+    ) -> Self {
+        let o: Self = glib::Object::new();
+        let imp = o.imp();
+        *imp.name.borrow_mut() = name.to_string();
+        *imp.path.borrow_mut() = path.to_string();
+        *imp.size_text.borrow_mut() = size_text.to_string();
+        *imp.size_bytes.borrow_mut() = size_bytes;
+        *imp.modified.borrow_mut() = modified.to_string();
+        *imp.perms.borrow_mut() = perms.to_string();
+        *imp.is_dir.borrow_mut() = is_dir;
+        *imp.hidden.borrow_mut() = hidden;
+        *imp.icon.borrow_mut() = icon;
+        o
+    }
+
+    pub fn name(&self) -> String {
+        self.imp().name.borrow().clone()
+    }
+    pub fn path(&self) -> String {
+        self.imp().path.borrow().clone()
+    }
+    pub fn size_text(&self) -> String {
+        self.imp().size_text.borrow().clone()
+    }
+    pub fn size_bytes(&self) -> i64 {
+        *self.imp().size_bytes.borrow()
+    }
+    pub fn modified(&self) -> String {
+        self.imp().modified.borrow().clone()
+    }
+    pub fn perms(&self) -> String {
+        self.imp().perms.borrow().clone()
+    }
+    pub fn is_dir(&self) -> bool {
+        *self.imp().is_dir.borrow()
+    }
+    pub fn is_hidden(&self) -> bool {
+        *self.imp().hidden.borrow()
+    }
+    pub fn icon(&self) -> Option<gio::Icon> {
+        self.imp().icon.borrow().clone()
+    }
+}

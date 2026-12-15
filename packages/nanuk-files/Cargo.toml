@@ -1,0 +1,11 @@
+[package]
+name = "nanuk-files"
+version = "0.1.0"
+edition = "2021"
+description = "Gestor de archivos de Nanuk OS: minimalista, rápido, con escalado gráfico a sudo"
+
+[dependencies]
+adw = { package = "libadwaita", version = "0.7", features = ["v1_2"] }
+gtk = { package = "gtk4", version = "0.9" }
+anyhow = "1"
+chrono = "0.4"

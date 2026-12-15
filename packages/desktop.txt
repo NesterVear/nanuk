@@ -52,7 +52,7 @@ libsecret
 firefox
 
 # Archivos y visores
-nautilus
+nanuk-files
 sushi
 gvfs-mtp
 gvfs-smb

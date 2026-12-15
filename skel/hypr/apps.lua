@@ -5,4 +5,4 @@
 -- n.apps.terminal = "foot"       -- si instalas otra terminal
 -- n.apps.browser = "brave"
 -- n.apps.editor = "code"
--- n.apps.files = "nautilus --new-window"
+-- n.apps.files = "nanuk-files"

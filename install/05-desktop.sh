@@ -236,7 +236,7 @@ if [[ -z "$(xdg-settings get default-web-browser 2>/dev/null)" ]]; then
   done
 fi
 if [[ -z "$(xdg-mime query default inode/directory 2>/dev/null)" ]]; then
-  xdg-mime default org.gnome.Nautilus.desktop inode/directory || true
+  xdg-mime default org.nanuk.Files.desktop inode/directory || true
 fi
 
 # (La apariencia GTK vía gsettings se aplica en 06-dotfiles.sh, para que

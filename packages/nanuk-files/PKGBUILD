@@ -1,0 +1,24 @@
+# Maintainer: Nanuk OS <https://github.com/nestervear/nanuk>
+pkgname=nanuk-files
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Gestor de archivos de Nanuk OS (GTK4, minimalista, con escalado a sudo vía polkit)"
+arch=('x86_64')
+url="https://github.com/nestervear/nanuk"
+license=('MIT')
+depends=('gtk4' 'libadwaita' 'polkit')
+makedepends=('cargo' 'pkgconf')
+source=()
+sha256sums=()
+options=('!lto')
+
+build() {
+  cd "$startdir"
+  cargo build --release --locked
+}
+
+package() {
+  install -Dm755 "target/release/nanuk-files" "$pkgdir/usr/bin/nanuk-files"
+  install -Dm644 "nanuk-files.desktop" "$pkgdir/usr/share/applications/org.nanuk.Files.desktop"
+  install -Dm644 "org.nanuk.files.policy" "$pkgdir/usr/share/polkit-1/actions/org.nanuk.files.policy"
+}

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Nanuk Files
+Comment=Gestor de archivos de Nanuk OS
+Exec=nanuk-files
+Icon=system-file-manager
+Terminal=false
+Categories=System;FileManager;Utility;
+MimeType=inode/directory;
+StartupNotify=true
+X-GNOME-UsesNotifications=false

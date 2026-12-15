@@ -14,7 +14,7 @@ n.apps = {
   launcher = "fuzzel",
   -- gtk-launch abre el .desktop del navegador por defecto (xdg-settings).
   browser = 'gtk-launch "$(xdg-settings get default-web-browser)"',
-  files = "nautilus --new-window",
+  files = "nanuk-files",
   editor = "kitty nvim",
   code = "code",                       -- VS Code (visual-studio-code-bin, AUR)
   power_menu = "nanuk-power-menu",

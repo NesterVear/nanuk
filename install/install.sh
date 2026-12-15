@@ -27,6 +27,7 @@ export NANUK_ROOT="$(dirname "$INSTALL_DIR")"
 STEPS=(
   "01-preflight.sh|Comprobaciones"
   "02-pacman.sh|pacman y AUR (yay)"
+  "02b-nanuk-files.sh|nanuk-files (gestor de archivos)"
   "03-packages.sh|Paquetes (el más largo)"
   "04-services.sh|Servicios"
   "05-desktop.sh|Escritorio y arranque"
