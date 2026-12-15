@@ -226,7 +226,7 @@ recolocarlo a mano:
 | Mediana (60% x 65%) | btop, `nanuk menu`, nmtui, pavucontrol, Bitwarden, file-roller | flotando, centrada |
 | Grande (72% x 80%) | elegir o guardar archivos en cualquier app | flotando, centrada |
 | Navegador | Brave, Chromium y sus apps web | siempre en mosaico |
-| Resto | editores, terminal, Nautilus, VLC | en mosaico |
+| Resto | editores, terminal, Nanuk Files, VLC | en mosaico |
 
 Los modales se reconocen por el protocolo, no por el título, así que funciona
 en cualquier idioma. Para meter una app tuya en una talla, en
@@ -271,11 +271,11 @@ del archivo en `/usr/share/applications/` sin la extensión). Nanuk ya oculta
 las de avahi ("Examinador de servidores SSH/VNC") y algunas herramientas de
 dependencias (`default/hidden-apps.txt`). Aplica con el paso 06.
 
-### Apps GTK y Qt (Nautilus, diálogos, VLC, Bitwarden…)
+### Apps GTK y Qt (Nanuk Files, diálogos, VLC, Bitwarden…)
 
 Negro absoluto y blanco, iconos **Nanuk** (monocromos simbólicos, generados en
 `~/.local/share/icons/Nanuk`), cursor Adwaita, radio 0. La selección en listas
-y diálogos (Nautilus, abrir/guardar, el selector de carpetas de VS Code) es un
+y diálogos (Nanuk Files, abrir/guardar, el selector de carpetas de VS Code) es un
 **contorno de hielo** sin relleno; en las listas con columnas del diálogo GTK3
 solo lleva las líneas de arriba y abajo. Tres piezas, todas en `default/`:
 `gtk-3.0/` y `gtk-4.0/` (settings.ini + gtk.css) y el bloque `gsettings` del

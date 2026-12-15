@@ -50,7 +50,7 @@ Cosas de Nanuk que notarás en una máquina que era de trabajo:
 - `.bashrc` sigue cargando el `rc` de Omarchy además del de Nanuk (dos
   `fastfetch`, alias repetidos). Se limpia en la fase B.
 - El repo que usa el sistema es `~/.local/share/nanuk` (carpeta oculta, por el
-  punto de `.local`; en Nautilus, `Ctrl+H`). El respaldo de la migración está al
+  punto de `.local`; en Nanuk Files, `Ctrl+H`). El respaldo de la migración está al
   lado, en `~/.local/share/nanuk-migracion/`.
 
 ## Volver — `rollback-to-omarchy.sh`

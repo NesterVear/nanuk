@@ -388,6 +388,9 @@ cmd_update() {
     flatpak update --user -y || true
   fi
 
+  say "re-desplegando nanuk-files..."
+  bash "$REPO/install/02b-nanuk-files.sh" || warn "02b-nanuk-files falló; reintenta: bash $REPO/install/02b-nanuk-files.sh"
+
   say "re-desplegando la config por defecto (tu capa user/ no se toca)..."
   bash "$REPO/install/06-dotfiles.sh"
 

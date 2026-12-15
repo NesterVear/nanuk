@@ -43,6 +43,23 @@ sudo install -Dm644 "$SRC/nanuk-files.desktop" /usr/share/applications/org.nanuk
 sudo install -Dm644 "$SRC/org.nanuk.files.policy" /usr/share/polkit-1/actions/org.nanuk.files.policy
 sudo update-desktop-database /usr/share/applications &>/dev/null || true
 
+if command -v xdg-mime &>/dev/null; then
+  current_fm="$(xdg-mime query default inode/directory 2>/dev/null || true)"
+  if [[ -z "$current_fm" || "$current_fm" == org.gnome.Nautilus.desktop ]]; then
+    xdg-mime default org.nanuk.Files.desktop inode/directory || true
+  fi
+fi
+
+if pacman -Qq nautilus-python &>/dev/null; then
+  sudo pacman -Rns --noconfirm nautilus-python || true
+fi
+if pacman -Qq nautilus &>/dev/null; then
+  echo "→ quitando nautilus..."
+  sudo pacman -Rns --noconfirm nautilus \
+    || sudo pacman -R --noconfirm nautilus \
+    || echo "⚠ no se pudo quitar nautilus (¿algún paquete lo necesita?)"
+fi
+
 mkdir -p "$(dirname "$STAMP")"
 current_hash > "$STAMP"
 
