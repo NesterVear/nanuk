@@ -1,14 +1,15 @@
 mod items;
 mod ops;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::gdk;
-use gtk::{gio, glib};
+use gtk::{gdk_pixbuf, gio, glib};
+use gtk::glib::object::ObjectType;
 use gtk::glib::variant::ToVariant;
 
 use items::FileItem;
@@ -17,6 +18,10 @@ const HELPER_NAME: &str = "org.nanuk.Files.Helper";
 const HELPER_PATH: &str = "/org/nanuk/Files/Helper";
 const HELPER_IFACE: &str = "org.nanuk.Files.Helper";
 const POLKIT_ACTION: &str = "org.nanuk.files.privileged";
+
+const PREVIEWER_NAME: &str = "org.gnome.NautilusPreviewer";
+const PREVIEWER_PATH: &str = "/org/gnome/NautilusPreviewer";
+const PREVIEWER_IFACE: &str = "org.gnome.NautilusPreviewer2";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
@@ -97,6 +102,128 @@ struct CachedEntry {
 struct SelectedItem {
     file: gio::File,
     is_dir: bool,
+}
+
+#[derive(Clone)]
+struct ThumbCache {
+    inner: Rc<RefCell<ThumbCacheInner>>,
+}
+
+struct ThumbCacheInner {
+    entries: HashMap<String, ThumbEntry>,
+    bindings: HashMap<usize, ThumbBinding>,
+}
+
+enum ThumbEntry {
+    Loading,
+    Ready(gdk_pixbuf::Pixbuf),
+    Failed,
+}
+
+struct ThumbBinding {
+    image: glib::WeakRef<gtk::Image>,
+    key: String,
+}
+
+impl ThumbCache {
+    fn new() -> Self {
+        ThumbCache {
+            inner: Rc::new(RefCell::new(ThumbCacheInner {
+                entries: HashMap::new(),
+                bindings: HashMap::new(),
+            })),
+        }
+    }
+
+    fn bind(&self, image: &gtk::Image, fi: &FileItem, size: i32) {
+        let uri = fi.uri();
+        let key = thumb_key(&uri, size);
+        let ptr = image.as_ptr() as usize;
+        let weak = glib::WeakRef::new();
+        weak.set(Some(image));
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.bindings.insert(
+                ptr,
+                ThumbBinding {
+                    image: weak,
+                    key: key.clone(),
+                },
+            );
+        }
+        if fi.is_dir() || !fi.is_image() {
+            return;
+        }
+        let start_uri = {
+            let mut inner = self.inner.borrow_mut();
+            match inner.entries.get(&key) {
+                Some(ThumbEntry::Ready(pixbuf)) => {
+                    image.set_from_pixbuf(Some(pixbuf));
+                    return;
+                }
+                Some(ThumbEntry::Loading) | Some(ThumbEntry::Failed) => return,
+                None => {
+                    inner.entries.insert(key.clone(), ThumbEntry::Loading);
+                    uri
+                }
+            }
+        };
+        start_thumb_load(start_uri, key, size, self.clone());
+    }
+}
+
+fn thumb_key(uri: &str, size: i32) -> String {
+    format!("{uri}|{size}")
+}
+
+fn start_thumb_load(uri: String, key: String, size: i32, cache: ThumbCache) {
+    let file = gio::File::for_uri(&uri);
+    file.read_async(
+        glib::Priority::DEFAULT,
+        None::<&gio::Cancellable>,
+        move |res| {
+            let Ok(stream) = res else {
+                finish_thumb(&cache, &key, None);
+                return;
+            };
+            let cache_c = cache.clone();
+            let key_c = key.clone();
+            gdk_pixbuf::Pixbuf::from_stream_at_scale_async(
+                &stream,
+                size,
+                size,
+                true,
+                None::<&gio::Cancellable>,
+                move |res| {
+                    finish_thumb(&cache_c, &key_c, res.ok());
+                },
+            );
+        },
+    );
+}
+
+fn finish_thumb(cache: &ThumbCache, key: &str, pixbuf: Option<gdk_pixbuf::Pixbuf>) {
+    let mut inner = cache.inner.borrow_mut();
+    let Some(pixbuf) = pixbuf else {
+        inner.entries.insert(key.to_string(), ThumbEntry::Failed);
+        return;
+    };
+    inner
+        .entries
+        .insert(key.to_string(), ThumbEntry::Ready(pixbuf.clone()));
+    let mut dead = Vec::new();
+    for (ptr, binding) in inner.bindings.iter() {
+        if binding.key != key {
+            continue;
+        }
+        match binding.image.upgrade() {
+            Some(image) => image.set_from_pixbuf(Some(&pixbuf)),
+            None => dead.push(*ptr),
+        }
+    }
+    for ptr in dead {
+        inner.bindings.remove(&ptr);
+    }
 }
 
 fn main() -> glib::ExitCode {
@@ -359,6 +486,14 @@ entry selection { background-color: #9fd8ff; color: #000000; }
 .sidebar-label { font-size: 11pt; }
 .sidebar-row:hover { background-color: #141414; }
 .grid-caption, .list-caption { font-size: 11pt; }
+.copy-toast {
+  background-color: #141414;
+  border: 1px solid #9fd8ff;
+  border-radius: 999px;
+  padding: 8px 18px;
+  color: #ffffff;
+  font-size: 11pt;
+}
 "#;
 
 fn load_app_css() {
@@ -393,6 +528,41 @@ fn set_button_icon(btn: &gtk::Button, icon_name: &str) {
 }
 
 #[derive(Clone)]
+struct CopyToast {
+    revealer: gtk::Revealer,
+    label: gtk::Label,
+    generation: Rc<Cell<u64>>,
+}
+
+impl CopyToast {
+    fn show(&self, cut: bool, count: usize) {
+        let gen = self.generation.get().wrapping_add(1);
+        self.generation.set(gen);
+        let msg = if cut {
+            if count == 1 {
+                "Cortado: 1 elemento".to_string()
+            } else {
+                format!("Cortados: {count} elementos")
+            }
+        } else if count == 1 {
+            "Copiado: 1 elemento".to_string()
+        } else {
+            format!("Copiados: {count} elementos")
+        };
+        self.label.set_text(&msg);
+        self.revealer.set_reveal_child(true);
+        let revealer = self.revealer.clone();
+        let generation = self.generation.clone();
+        glib::timeout_add_local(std::time::Duration::from_millis(1400), move || {
+            if generation.get() == gen {
+                revealer.set_reveal_child(false);
+            }
+            glib::ControlFlow::Break
+        });
+    }
+}
+
+#[derive(Clone)]
 struct Ui {
     store: gio::ListStore,
     selection: gtk::MultiSelection,
@@ -405,6 +575,7 @@ struct Ui {
     list_view: gtk::ListView,
     grid_view: gtk::GridView,
     btn_view: gtk::Button,
+    toast: CopyToast,
 }
 
 #[derive(Clone)]
@@ -504,13 +675,39 @@ fn save_config(
 
 fn network_label(uri: &str) -> String {
     let without = uri.split_once("://").map(|(_, r)| r).unwrap_or(uri);
-    without.trim_end_matches('/').to_string()
+    decode_percent(without.trim_end_matches('/'))
+}
+
+fn map_network_scheme(s: &str) -> Option<&'static str> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "smb" | "cifs" => Some("smb"),
+        "ftp" => Some("ftp"),
+        "sftp" => Some("sftp"),
+        "dav" | "webdav" => Some("dav"),
+        "davs" => Some("davs"),
+        "afp" => Some("afp"),
+        "nfs" => Some("nfs"),
+        _ => None,
+    }
 }
 
 fn is_network_uri(uri: &str) -> bool {
     uri.split_once("://")
-        .map(|(s, _)| matches!(s, "smb" | "ftp" | "sftp" | "dav" | "davs" | "afp" | "nfs"))
-        .unwrap_or(false)
+        .and_then(|(s, _)| map_network_scheme(s))
+        .is_some()
+}
+
+fn network_uri_key(uri: &str) -> String {
+    let trimmed = uri.trim_end_matches('/');
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_string();
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    let host = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    format!("{scheme}://{host}{path}")
 }
 
 fn network_config_path() -> PathBuf {
@@ -539,16 +736,32 @@ fn save_network_locations(list: &[String]) {
     let _ = std::fs::write(file, body);
 }
 
+fn mount_network_uri(m: &gio::Mount) -> Option<String> {
+    let root = m.root();
+    if let Some(p) = root.path() {
+        if let Some(uri) = gvfs_uri(&p.display().to_string()) {
+            return Some(uri);
+        }
+    }
+    let uri = root.uri().to_string();
+    if is_network_uri(&uri) {
+        Some(uri)
+    } else {
+        None
+    }
+}
+
 fn network_mounts() -> Vec<String> {
     let mon = gio::VolumeMonitor::get();
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for m in mon.mounts() {
         if m.is_shadowed() {
             continue;
         }
-        let uri = m.root().uri().to_string();
-        if is_network_uri(&uri) && !out.iter().any(|x| x == &uri) {
-            out.push(uri);
+        if let Some(uri) = mount_network_uri(&m) {
+            if !out.iter().any(|x| network_uri_key(x) == network_uri_key(&uri)) {
+                out.push(uri);
+            }
         }
     }
     out
@@ -557,7 +770,10 @@ fn network_mounts() -> Vec<String> {
 fn current_network_uris(state: &Rc<RefCell<State>>) -> Vec<String> {
     let mut out = state.borrow().network.clone();
     for uri in network_mounts() {
-        if !out.iter().any(|u| u == &uri) {
+        if !out
+            .iter()
+            .any(|u| network_uri_key(u) == network_uri_key(&uri))
+        {
             out.push(uri);
         }
     }
@@ -565,11 +781,13 @@ fn current_network_uris(state: &Rc<RefCell<State>>) -> Vec<String> {
 }
 
 fn find_mount_for_uri(uri: &str) -> Option<gio::Mount> {
-    let base = uri.trim_end_matches('/');
+    let base = network_uri_key(uri);
     let mon = gio::VolumeMonitor::get();
     for m in mon.mounts() {
-        let root = m.root().uri().to_string();
-        let root = root.trim_end_matches('/');
+        let Some(root_uri) = mount_network_uri(&m) else {
+            continue;
+        };
+        let root = network_uri_key(&root_uri);
         if root == base || base.starts_with(&format!("{root}/")) {
             return Some(m);
         }
@@ -577,24 +795,146 @@ fn find_mount_for_uri(uri: &str) -> Option<gio::Mount> {
     None
 }
 
-fn encode_uri_part(s: &str) -> String {
+fn encode_uri_component(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'.'
-            | b'_'
-            | b'~'
-            | b':'
-            | b'['
-            | b']' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{:02X}", b)),
         }
     }
     out
+}
+
+fn encode_uri_path_segment(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push_str(&s[i..i + 3]);
+            i += 3;
+            continue;
+        }
+        let b = bytes[i];
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+        i += 1;
+    }
+    out
+}
+
+fn build_network_uri(
+    default_scheme: &str,
+    host_input: &str,
+    share_input: &str,
+    user_input: &str,
+) -> Result<String, String> {
+    let mut input = host_input.trim().to_string();
+    if input.is_empty() {
+        return Err("Falta el servidor.".into());
+    }
+    let mut scheme = map_network_scheme(default_scheme)
+        .unwrap_or("smb")
+        .to_string();
+
+    if input.contains('\\') {
+        input = input.replace('\\', "/");
+    }
+    input = input.trim_start_matches('/').to_string();
+    if input.is_empty() {
+        return Err("Falta el servidor.".into());
+    }
+
+    if let Some((maybe_scheme, rest)) = input.split_once("://") {
+        if let Some(mapped) = map_network_scheme(maybe_scheme) {
+            scheme = mapped.to_string();
+        }
+        input = rest.trim_start_matches('/').to_string();
+    }
+    if input.is_empty() {
+        return Err("Falta el servidor.".into());
+    }
+
+    let (authority, typed_path) = match input.split_once('/') {
+        Some((a, p)) => (a.to_string(), p.trim_matches('/').to_string()),
+        None => (input.clone(), String::new()),
+    };
+    let mut user = user_input.trim().to_string();
+    let host = match authority.rsplit_once('@') {
+        Some((u, h)) => {
+            if user.is_empty() {
+                user = decode_percent(u);
+            }
+            h.to_string()
+        }
+        None => authority,
+    };
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("Falta el servidor.".into());
+    }
+
+    let share_field = share_input.trim().trim_matches('/').to_string();
+    let path = match (typed_path.is_empty(), share_field.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => share_field,
+        (false, true) => typed_path,
+        (false, false) => format!("{typed_path}/{share_field}"),
+    };
+
+    let mut uri = format!("{scheme}://");
+    if !user.is_empty() {
+        uri.push_str(&encode_uri_component(&user));
+        uri.push('@');
+    }
+    uri.push_str(host);
+    if !path.is_empty() {
+        let parts: Vec<String> = path
+            .split('/')
+            .filter(|p| !p.is_empty())
+            .map(encode_uri_component)
+            .collect();
+        if !parts.is_empty() {
+            uri.push('/');
+            uri.push_str(&parts.join("/"));
+        }
+    }
+    Ok(uri)
+}
+
+fn normalize_network_uri(text: &str) -> Option<String> {
+    let t = text.trim();
+    let (scheme_part, rest) = t.split_once("://")?;
+    let scheme = map_network_scheme(scheme_part)?;
+    let (authority, path) = match rest.split_once('/') {
+        Some((a, p)) => (a.trim(), Some(p)),
+        None => (rest.trim(), None),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let mut out = format!("{scheme}://{authority}");
+    if let Some(p) = path {
+        out.push('/');
+        out.push_str(
+            &p.split('/')
+                .map(encode_uri_path_segment)
+                .collect::<Vec<_>>()
+                .join("/"),
+        );
+    }
+    Some(out)
 }
 
 fn run_bg<F, T>(work: F, done: impl FnOnce(T) + 'static)
@@ -706,6 +1046,7 @@ fn build_ui(app: &adw::Application) {
     let options_menu = gio::Menu::new();
     options_menu.append(Some("Carpeta nueva"), Some("win.mkdir"));
     options_menu.append(Some("Archivo nuevo"), Some("win.touch"));
+    options_menu.append(Some("Vista previa"), Some("win.preview"));
     options_menu.append(Some("Abrir terminal aquí"), Some("win.terminal"));
     options_menu.append(Some("Conectar a servidor…"), Some("win.connect-network"));
     options_menu.append(Some("Pegar"), Some("win.paste"));
@@ -774,15 +1115,24 @@ fn build_ui(app: &adw::Application) {
     let store = gio::ListStore::new::<FileItem>();
     let selection = gtk::MultiSelection::new(Some(store.clone()));
     let list_icon_size = (cfg.icon_size / 2).max(28);
+    let thumbs = ThumbCache::new();
 
     let list_view =
         gtk::ListView::new(Some(selection.clone()), None::<gtk::SignalListItemFactory>);
-    list_view.set_factory(Some(&list_factory(selection.clone(), list_icon_size)));
+    list_view.set_factory(Some(&list_factory(
+        selection.clone(),
+        list_icon_size,
+        thumbs.clone(),
+    )));
     list_view.set_show_separators(true);
 
     let grid_view =
         gtk::GridView::new(Some(selection.clone()), None::<gtk::SignalListItemFactory>);
-    grid_view.set_factory(Some(&grid_factory(selection.clone(), cfg.icon_size)));
+    grid_view.set_factory(Some(&grid_factory(
+        selection.clone(),
+        cfg.icon_size,
+        thumbs.clone(),
+    )));
     grid_view.set_max_columns(8);
     grid_view.set_min_columns(2);
 
@@ -854,11 +1204,28 @@ fn build_ui(app: &adw::Application) {
         window.add_breakpoint(bp);
     }
 
+    let toast_label = gtk::Label::new(None);
+    toast_label.add_css_class("copy-toast");
+    let toast_revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideUp)
+        .transition_duration(180)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::End)
+        .margin_bottom(48)
+        .build();
+    toast_revealer.set_child(Some(&toast_label));
+    toast_revealer.set_can_target(false);
+    let content_overlay = gtk::Overlay::new();
+    content_overlay.set_hexpand(true);
+    content_overlay.set_vexpand(true);
+    content_overlay.set_child(Some(&split));
+    content_overlay.add_overlay(&toast_revealer);
+
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     vbox.append(&header);
     vbox.append(&toolbar);
     vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    vbox.append(&split);
+    vbox.append(&content_overlay);
     vbox.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     vbox.append(&status);
     window.set_content(Some(&vbox));
@@ -875,6 +1242,11 @@ fn build_ui(app: &adw::Application) {
         list_view: list_view.clone(),
         grid_view: grid_view.clone(),
         btn_view: btn_view.clone(),
+        toast: CopyToast {
+            revealer: toast_revealer.clone(),
+            label: toast_label.clone(),
+            generation: Rc::new(Cell::new(0)),
+        },
     };
 
     let refresh_holder: Rc<RefCell<Option<std::rc::Weak<dyn Fn()>>>> =
@@ -901,7 +1273,7 @@ fn build_ui(app: &adw::Application) {
     };
 
     populate_sidebar(&sidebar, &state, &refresh, &window);
-    add_actions(&window, &state, &refresh, &sidebar, &save_cfg, &ui);
+    add_actions(&window, &state, &refresh, &sidebar, &save_cfg, &ui, &thumbs);
 
     attach_drop_target(&list_view, &state, &refresh, &window);
     attach_drop_target(&grid_view, &state, &refresh, &window);
@@ -1039,11 +1411,21 @@ fn build_ui(app: &adw::Application) {
         let path_entry_c = path_entry.clone();
         let path_stack_c = path_stack.clone();
         let search_c = search.clone();
+        let toast = ui.toast.clone();
         let key = gtk::EventControllerKey::new();
         key.connect_key_pressed(move |_, keyval, _, mods| {
             use gdk::Key;
             let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
             let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+            if keyval == Key::space
+                && !ctrl
+                && !alt
+                && !path_entry_c.has_focus()
+                && !search_c.has_focus()
+            {
+                preview_selection(&win, &sel);
+                return glib::Propagation::Stop;
+            }
             if keyval == Key::Delete || keyval == Key::KP_Delete {
                 trash_selection(&win, &sel, &r);
                 return glib::Propagation::Stop;
@@ -1077,11 +1459,17 @@ fn build_ui(app: &adw::Application) {
                         return glib::Propagation::Stop;
                     }
                     Key::c | Key::C => {
-                        set_clipboard_from_selection(&sel, &st, false);
+                        let n = set_clipboard_from_selection(&sel, &st, false);
+                        if n > 0 {
+                            toast.show(false, n);
+                        }
                         return glib::Propagation::Stop;
                     }
                     Key::x | Key::X => {
-                        set_clipboard_from_selection(&sel, &st, true);
+                        let n = set_clipboard_from_selection(&sel, &st, true);
+                        if n > 0 {
+                            toast.show(true, n);
+                        }
                         return glib::Propagation::Stop;
                     }
                     Key::v | Key::V => {
@@ -1153,10 +1541,14 @@ fn build_ui(app: &adw::Application) {
         let win = window.clone();
         let mon = gio::VolumeMonitor::get();
         mon.connect_mount_removed(move |_, m| {
-            let uri = m.root().uri().to_string();
-            if is_network_uri(&uri) {
-                let base = uri.trim_end_matches('/');
-                let cur = st.borrow().current.uri().to_string();
+            if let Some(uri) = mount_network_uri(m) {
+                let base = network_uri_key(&uri);
+                let cur_file = st.borrow().current.clone();
+                let cur_uri = cur_file
+                    .path()
+                    .and_then(|p| gvfs_uri(&p.display().to_string()))
+                    .unwrap_or_else(|| cur_file.uri().to_string());
+                let cur = network_uri_key(&cur_uri);
                 if cur == base || cur.starts_with(&format!("{base}/")) {
                     navigate_to(&st, gio::File::for_path(home_dir()));
                     r();
@@ -1172,7 +1564,7 @@ fn build_ui(app: &adw::Application) {
         let win = window.clone();
         let mon = gio::VolumeMonitor::get();
         mon.connect_mount_changed(move |_, m| {
-            if is_network_uri(&m.root().uri()) {
+            if mount_network_uri(m).is_some() {
                 populate_sidebar(&sb, &st, &r, &win);
             }
         });
@@ -1243,10 +1635,28 @@ fn shellexpand(t: &str) -> String {
 
 fn location_from_text(text: &str) -> gio::File {
     let t = text.trim();
+    if let Some(unc) = t.strip_prefix("\\\\") {
+        let rest = unc.replace('\\', "/");
+        if let Ok(uri) = build_network_uri("smb", &rest, "", "") {
+            return gio::File::for_uri(&uri);
+        }
+    }
+    if let Some(uri) = normalize_network_uri(t) {
+        return gio::File::for_uri(&uri);
+    }
     if t.contains("://") {
         gio::File::for_uri(t)
     } else {
         gio::File::for_path(PathBuf::from(shellexpand(t)))
+    }
+}
+
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -1256,8 +1666,8 @@ fn decode_percent(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            if let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                out.push(hi * 16 + lo);
                 i += 3;
                 continue;
             }
@@ -1268,68 +1678,100 @@ fn decode_percent(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn gvfs_display(path: &str) -> Option<String> {
+struct GvfsRemote {
+    scheme: &'static str,
+    user: String,
+    host: String,
+    share: String,
+    path: String,
+}
+
+fn parse_gvfs_location(path: &str) -> Option<GvfsRemote> {
     let (before, after) = path.split_once("/gvfs/")?;
     if !before.starts_with("/run/user/") {
         return None;
     }
     let (mount, rest) = match after.split_once('/') {
-        Some((m, r)) => (m, format!("/{r}")),
+        Some((m, r)) => (m, r.trim_start_matches('/').to_string()),
         None => (after, String::new()),
     };
-    if let Some(params) = mount.strip_prefix("smb-share:") {
-        let mut server = String::new();
-        let mut share = String::new();
-        for kv in params.split(',') {
-            if let Some((k, v)) = kv.split_once('=') {
-                match k {
-                    "server" => server = v.to_string(),
-                    "share" => share = v.to_string(),
-                    _ => {}
-                }
-            }
-        }
-        if server.is_empty() {
-            return None;
-        }
-        let mut out = format!("smb://{server}");
-        if !share.is_empty() {
-            out.push('/');
-            out.push_str(&share);
-        }
-        out.push_str(&rest);
-        return Some(decode_percent(&out));
-    }
-    let scheme = if mount.starts_with("ftp:") {
-        "ftp"
-    } else if mount.starts_with("sftp:") {
-        "sftp"
+    let (scheme, params) = if let Some(p) = mount.strip_prefix("smb-share:") {
+        ("smb", p)
+    } else if let Some(p) = mount.strip_prefix("ftp:") {
+        ("ftp", p)
+    } else if let Some(p) = mount.strip_prefix("sftp:") {
+        ("sftp", p)
     } else {
         return None;
     };
-    let params = mount.split_once(':').map(|(_, p)| p).unwrap_or("");
-    let mut host = String::new();
+    let mut server = String::new();
+    let mut share = String::new();
     let mut user = String::new();
+    let mut port = String::new();
     for kv in params.split(',') {
         if let Some((k, v)) = kv.split_once('=') {
+            let value = decode_percent(v);
             match k {
-                "host" => host = v.to_string(),
-                "user" => user = v.to_string(),
+                "server" | "host" => server = value,
+                "share" => share = value,
+                "user" => user = value,
+                "port" => port = value,
                 _ => {}
             }
         }
     }
-    if host.is_empty() {
+    if server.is_empty() {
         return None;
     }
-    let mut out = format!("{scheme}://");
-    if !user.is_empty() {
-        out.push_str(&decode_percent(&user));
-        out.push('@');
+    let mut host = server;
+    if scheme != "smb" && !port.is_empty() {
+        if host.contains(':') && !host.starts_with('[') {
+            host = format!("[{host}]");
+        }
+        host = format!("{host}:{port}");
     }
-    out.push_str(&host);
-    out.push_str(&rest);
-    Some(decode_percent(&out))
+    Some(GvfsRemote {
+        scheme,
+        user,
+        host,
+        share,
+        path: decode_percent(&rest),
+    })
+}
+
+impl GvfsRemote {
+    fn encoded_uri(&self) -> String {
+        let mut uri = format!("{}://", self.scheme);
+        if !self.user.is_empty() {
+            uri.push_str(&encode_uri_component(&self.user));
+            uri.push('@');
+        }
+        uri.push_str(&self.host);
+        let mut segments: Vec<String> = Vec::new();
+        if self.scheme == "smb" && !self.share.is_empty() {
+            segments.push(encode_uri_component(&self.share));
+        }
+        for segment in self.path.split('/').filter(|s| !s.is_empty()) {
+            segments.push(encode_uri_component(segment));
+        }
+        if !segments.is_empty() {
+            uri.push('/');
+            uri.push_str(&segments.join("/"));
+        }
+        uri
+    }
+
+    fn display_uri(&self) -> String {
+        decode_percent(&self.encoded_uri())
+    }
+}
+
+fn gvfs_uri(path: &str) -> Option<String> {
+    parse_gvfs_location(path).map(|r| r.encoded_uri())
+}
+
+fn gvfs_display(path: &str) -> Option<String> {
+    parse_gvfs_location(path).map(|r| r.display_uri())
 }
 
 fn file_display(file: &gio::File) -> String {
@@ -1340,11 +1782,19 @@ fn file_display(file: &gio::File) -> String {
             return pretty;
         }
         if !uri.starts_with("file://") {
-            return uri;
+            return if is_network_uri(&uri) {
+                decode_percent(&uri)
+            } else {
+                uri
+            };
         }
         return ps;
     }
-    uri
+    if is_network_uri(&uri) {
+        decode_percent(&uri)
+    } else {
+        uri
+    }
 }
 
 fn open_location<F: FnOnce(gio::File) + 'static>(
@@ -1356,6 +1806,26 @@ fn open_location<F: FnOnce(gio::File) + 'static>(
     let scheme = uri.split_once("://").map(|(s, _)| s).unwrap_or("");
     if file.path().is_some() || matches!(scheme, "trash" | "recent" | "network" | "computer") {
         on_ready(file);
+        return;
+    }
+    let ftype = file.query_file_type(
+        gio::FileQueryInfoFlags::NONE,
+        None::<&gio::Cancellable>,
+    );
+    if ftype == gio::FileType::Mountable {
+        let op = gtk::MountOperation::new(Some(win));
+        let win_c = win.clone();
+        let file_c = file.clone();
+        file.mount_mountable(
+            gio::MountMountFlags::NONE,
+            Some(&op),
+            None::<&gio::Cancellable>,
+            move |res| match res {
+                Ok(mounted) => on_ready(mounted),
+                Err(e) if e.matches(gio::IOErrorEnum::AlreadyMounted) => on_ready(file_c),
+                Err(e) => show_error(&win_c, &format!("No se pudo conectar:\n{e}")),
+            },
+        );
         return;
     }
     if file
@@ -1374,6 +1844,7 @@ fn open_location<F: FnOnce(gio::File) + 'static>(
         None::<&gio::Cancellable>,
         move |res| match res {
             Ok(()) => on_ready(file_c),
+            Err(e) if e.matches(gio::IOErrorEnum::AlreadyMounted) => on_ready(file_c),
             Err(e) => show_error(&win_c, &format!("No se pudo conectar:\n{e}")),
         },
     );
@@ -1496,6 +1967,7 @@ fn refresh_dir(state: &Rc<RefCell<State>>, ui: &Ui, win: &adw::ApplicationWindow
                             &e.perms,
                             e.is_dir,
                             e.hidden,
+                            e.is_image,
                             e.icon,
                         ),
                     });
@@ -1556,18 +2028,66 @@ fn selected_files(sel: &gtk::MultiSelection) -> Vec<gio::File> {
     selected_items(sel).into_iter().map(|i| i.file).collect()
 }
 
+fn show_preview(win: &adw::ApplicationWindow, uri: String) {
+    let win = win.clone();
+    gio::bus_get(
+        gio::BusType::Session,
+        None::<&gio::Cancellable>,
+        move |res| {
+            let conn = match res {
+                Ok(c) => c,
+                Err(e) => {
+                    show_error(&win, &format!("No se pudo abrir la vista previa:\n{e}"));
+                    return;
+                }
+            };
+            let params = (uri, String::new(), true, String::new()).to_variant();
+            conn.call(
+                Some(PREVIEWER_NAME),
+                PREVIEWER_PATH,
+                PREVIEWER_IFACE,
+                "ShowFile",
+                Some(&params),
+                None,
+                gio::DBusCallFlags::NONE,
+                30_000,
+                None::<&gio::Cancellable>,
+                move |res| {
+                    if let Err(e) = res {
+                        show_error(
+                            &win,
+                            &format!(
+                                "No se pudo abrir la vista previa (¿está instalado sushi?):\n{e}"
+                            ),
+                        );
+                    }
+                },
+            );
+        },
+    );
+}
+
+fn preview_selection(win: &adw::ApplicationWindow, sel: &gtk::MultiSelection) {
+    let items = selected_items(sel);
+    if let Some(item) = items.first() {
+        show_preview(win, item.file.uri().to_string());
+    }
+}
+
 fn set_clipboard_from_selection(
     sel: &gtk::MultiSelection,
     state: &Rc<RefCell<State>>,
     cut: bool,
-) {
+) -> usize {
     let files = selected_files(sel);
     if files.is_empty() {
-        return;
+        return 0;
     }
+    let count = files.len();
     let mut s = state.borrow_mut();
     s.clipboard = files;
     s.clipboard_cut = cut;
+    count
 }
 
 fn short_names(paths: &[PathBuf]) -> String {
@@ -1618,9 +2138,15 @@ fn trash_selection(
                     perm,
                 );
             } else {
-                show_error(
+                let retry_files: Vec<gio::File> = failed.iter().map(|(f, _)| f.clone()).collect();
+                let detail = failed[0].1.clone();
+                confirm_permanent_delete(
                     &win_c,
-                    &format!("No se pudo mover a la papelera:\n{}", failed[0].1),
+                    retry_files,
+                    &r,
+                    &format!(
+                        "No se pudo mover a la papelera:\n{detail}\n\n¿Borrar definitivamente sin pasar por la papelera?"
+                    ),
                 );
             }
             r();
@@ -1637,15 +2163,32 @@ fn delete_perm_selection(
     if files.is_empty() {
         return;
     }
+    confirm_permanent_delete(
+        win,
+        files.clone(),
+        refresh,
+        &format!(
+            "Se borrarán {} elementos. No se puede deshacer.\n¿Continuar?",
+            files.len()
+        ),
+    );
+}
+
+fn confirm_permanent_delete(
+    win: &adw::ApplicationWindow,
+    files: Vec<gio::File>,
+    refresh: &Rc<dyn Fn()>,
+    message: &str,
+) {
+    if files.is_empty() {
+        return;
+    }
     let dlg = gtk::MessageDialog::new(
         Some(win),
         gtk::DialogFlags::MODAL,
         gtk::MessageType::Question,
         gtk::ButtonsType::OkCancel,
-        &format!(
-            "Se borrarán {} elementos. No se puede deshacer.\n¿Continuar?",
-            files.len()
-        ),
+        message,
     );
     let win_c = win.clone();
     let r = refresh.clone();
@@ -2037,8 +2580,13 @@ fn remove_network_location(
         s.network.retain(|u| u != uri);
         save_network_locations(&s.network);
     }
-    let base = uri.trim_end_matches('/');
-    let cur = state.borrow().current.uri().to_string();
+    let base = network_uri_key(uri);
+    let cur_file = state.borrow().current.clone();
+    let cur_uri = cur_file
+        .path()
+        .and_then(|p| gvfs_uri(&p.display().to_string()))
+        .unwrap_or_else(|| cur_file.uri().to_string());
+    let cur = network_uri_key(&cur_uri);
     if cur == base || cur.starts_with(&format!("{base}/")) {
         navigate_to(state, gio::File::for_path(home_dir()));
         refresh();
@@ -2190,24 +2738,15 @@ fn prompt_connect_network(
             _ => "sftp",
         };
         let host_txt = host_c.text().trim().to_string();
-        if host_txt.is_empty() {
-            show_error(&win_c, "Falta el servidor.");
-            return;
-        }
         let user_txt = user_c.text().trim().to_string();
         let share_txt = share_c.text().trim().trim_matches('/').to_string();
-
-        let mut uri = format!("{scheme}://");
-        if !user_txt.is_empty() {
-            uri.push_str(&encode_uri_part(&user_txt));
-            uri.push('@');
-        }
-        uri.push_str(&encode_uri_part(&host_txt));
-        if !share_txt.is_empty() {
-            let parts: Vec<String> = share_txt.split('/').map(encode_uri_part).collect();
-            uri.push('/');
-            uri.push_str(&parts.join("/"));
-        }
+        let uri = match build_network_uri(scheme, &host_txt, &share_txt, &user_txt) {
+            Ok(uri) => uri,
+            Err(e) => {
+                show_error(&win_c, &e);
+                return;
+            }
+        };
         d.destroy();
 
         let file = gio::File::for_uri(&uri);
@@ -2231,7 +2770,11 @@ fn prompt_connect_network(
     dlg.show();
 }
 
-fn list_factory(selection: gtk::MultiSelection, icon_size: i32) -> gtk::SignalListItemFactory {
+fn list_factory(
+    selection: gtk::MultiSelection,
+    icon_size: i32,
+    thumbs: ThumbCache,
+) -> gtk::SignalListItemFactory {
     let f = gtk::SignalListItemFactory::new();
     f.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
@@ -2287,7 +2830,9 @@ fn list_factory(selection: gtk::MultiSelection, icon_size: i32) -> gtk::SignalLi
 
         item.set_child(Some(&row));
     });
-    f.connect_bind(|_, obj| {
+    let thumbs_bind = thumbs.clone();
+    let bind_size = icon_size;
+    f.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let fi = item.item().and_downcast::<FileItem>().unwrap();
         let row = item.child().and_downcast::<gtk::Box>().unwrap();
@@ -2313,11 +2858,16 @@ fn list_factory(selection: gtk::MultiSelection, icon_size: i32) -> gtk::SignalLi
         size.set_text(&fi.size_text());
         modified.set_text(&fi.modified());
         perms.set_text(&fi.perms());
+        thumbs_bind.bind(&icon, &fi, bind_size);
     });
     f
 }
 
-fn grid_factory(selection: gtk::MultiSelection, icon_size: i32) -> gtk::SignalListItemFactory {
+fn grid_factory(
+    selection: gtk::MultiSelection,
+    icon_size: i32,
+    thumbs: ThumbCache,
+) -> gtk::SignalListItemFactory {
     let f = gtk::SignalListItemFactory::new();
     f.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
@@ -2361,7 +2911,9 @@ fn grid_factory(selection: gtk::MultiSelection, icon_size: i32) -> gtk::SignalLi
 
         item.set_child(Some(&b));
     });
-    f.connect_bind(|_, obj| {
+    let thumbs_bind = thumbs.clone();
+    let bind_size = icon_size;
+    f.connect_bind(move |_, obj| {
         let item = obj.downcast_ref::<gtk::ListItem>().unwrap();
         let fi = item.item().and_downcast::<FileItem>().unwrap();
         let b = item.child().and_downcast::<gtk::Box>().unwrap();
@@ -2375,6 +2927,7 @@ fn grid_factory(selection: gtk::MultiSelection, icon_size: i32) -> gtk::SignalLi
             icon.set_icon_name(Some("text-x-generic-symbolic"));
         }
         name.set_text(&fi.name());
+        thumbs_bind.bind(&icon, &fi, bind_size);
     });
     f
 }
@@ -2442,13 +2995,17 @@ fn show_context_menu(
         let sel_c = sel.clone();
         add_btn(
             "Copiar",
-            Box::new(move || set_clipboard_from_selection(&sel_c, &st, false)),
+            Box::new(move || {
+                set_clipboard_from_selection(&sel_c, &st, false);
+            }),
         );
         let st = state.clone();
         let sel_c = sel.clone();
         add_btn(
             "Cortar",
-            Box::new(move || set_clipboard_from_selection(&sel_c, &st, true)),
+            Box::new(move || {
+                set_clipboard_from_selection(&sel_c, &st, true);
+            }),
         );
         let win_c = win.clone();
         let sel_c = sel.clone();
@@ -2600,6 +3157,65 @@ fn start_transfer(
     );
 }
 
+fn show_transfer_dialog(
+    win: &adw::ApplicationWindow,
+    cut: bool,
+    total: usize,
+) -> (gtk::Window, gtk::Label) {
+    let title = if cut {
+        "Moviendo archivos"
+    } else {
+        "Copiando archivos"
+    };
+    let dlg = gtk::Window::builder()
+        .title(title)
+        .modal(true)
+        .resizable(false)
+        .build();
+    dlg.set_transient_for(Some(win));
+    dlg.set_default_size(360, -1);
+    let header = gtk::HeaderBar::new();
+    header.set_show_title_buttons(false);
+    let header_title = gtk::Label::new(Some(title));
+    header_title.add_css_class("title");
+    header.set_title_widget(Some(&header_title));
+    dlg.set_titlebar(Some(&header));
+
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    vbox.set_margin_start(18);
+    vbox.set_margin_end(18);
+    vbox.set_margin_top(18);
+    vbox.set_margin_bottom(18);
+    let spinner = gtk::Spinner::new();
+    spinner.set_size_request(32, 32);
+    spinner.set_halign(gtk::Align::Center);
+    spinner.start();
+    let verb = if cut { "Moviendo" } else { "Copiando" };
+    let label = gtk::Label::new(Some(&format!(
+        "{verb} {total} elemento{}…",
+        if total == 1 { "" } else { "s" }
+    )));
+    label.set_halign(gtk::Align::Center);
+    label.set_justify(gtk::Justification::Center);
+    label.set_wrap(true);
+    label.set_max_width_chars(40);
+    label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    vbox.append(&spinner);
+    vbox.append(&label);
+    dlg.set_child(Some(&vbox));
+    dlg.present();
+    (dlg, label)
+}
+
+enum TransferEvent {
+    Progress {
+        done: usize,
+        total: usize,
+        name: String,
+    },
+    Finished(Vec<(Option<PathBuf>, String)>),
+}
+
 fn perform_transfer(
     files: Vec<gio::File>,
     dest: gio::File,
@@ -2609,59 +3225,94 @@ fn perform_transfer(
     state: &Rc<RefCell<State>>,
     refresh: &Rc<dyn Fn()>,
 ) {
+    let total = files.len();
+    let (dialog, label) = show_transfer_dialog(win, cut, total);
+    let (tx, rx) = std::sync::mpsc::channel::<TransferEvent>();
     let files_c = files.clone();
     let dest_c = dest.clone();
+    std::thread::spawn(move || {
+        let total = files_c.len();
+        let mut failed: Vec<(Option<PathBuf>, String)> = Vec::new();
+        for (idx, src) in files_c.iter().enumerate() {
+            let name = src
+                .basename()
+                .map(|b| b.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let _ = tx.send(TransferEvent::Progress {
+                done: idx,
+                total,
+                name,
+            });
+            let res = if cut {
+                ops::move_entry(src, &dest_c, policy)
+            } else {
+                ops::copy_entry(src, &dest_c, policy)
+            };
+            if let Err(e) = res {
+                failed.push((src.path(), e));
+            }
+        }
+        let _ = tx.send(TransferEvent::Finished(failed));
+    });
+
     let win_c = win.clone();
     let st = state.clone();
     let r = refresh.clone();
-    run_bg(
-        move || {
-            let mut failed: Vec<(Option<PathBuf>, String)> = Vec::new();
-            for src in &files_c {
-                let res = if cut {
-                    ops::move_entry(src, &dest_c, policy)
-                } else {
-                    ops::copy_entry(src, &dest_c, policy)
-                };
-                if let Err(e) = res {
-                    failed.push((src.path(), e));
+    glib::timeout_add_local(std::time::Duration::from_millis(50), move || {
+        let verb = if cut { "Moviendo" } else { "Copiando" };
+        loop {
+            match rx.try_recv() {
+                Ok(TransferEvent::Progress { done, total, name }) => {
+                    if name.is_empty() {
+                        label.set_text(&format!("{verb} {} de {total}…", done + 1));
+                    } else {
+                        label.set_text(&format!("{verb} {} de {total}…\n{name}", done + 1));
+                    }
+                }
+                Ok(TransferEvent::Finished(failed)) => {
+                    dialog.close();
+                    if failed.is_empty() {
+                        if cut {
+                            st.borrow_mut().clipboard.clear();
+                        }
+                        r();
+                        return glib::ControlFlow::Break;
+                    }
+                    let perm: Vec<PathBuf> = failed
+                        .iter()
+                        .filter(|(_, m)| ops::is_permission_error(m))
+                        .filter_map(|(p, _)| p.clone())
+                        .collect();
+                    if !perm.is_empty() && perm.len() == failed.len() {
+                        if let Some(dest_local) = dest.path() {
+                            let mut v = perm;
+                            v.push(dest_local);
+                            ask_admin(
+                                &win_c,
+                                "Se necesita permiso de administrador",
+                                "Sin permiso para completar la operación.\n\n¿Reintentar como administrador?",
+                                if cut { "move" } else { "copy" },
+                                v,
+                            );
+                        } else {
+                            show_error(&win_c, &format!("No se pudo completar:\n{}", failed[0].1));
+                        }
+                    } else {
+                        show_error(&win_c, &format!("No se pudo completar:\n{}", failed[0].1));
+                    }
+                    r();
+                    return glib::ControlFlow::Break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    return glib::ControlFlow::Continue;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    dialog.close();
+                    return glib::ControlFlow::Break;
                 }
             }
-            failed
-        },
-        move |failed| {
-            if failed.is_empty() {
-                if cut {
-                    st.borrow_mut().clipboard.clear();
-                }
-                r();
-                return;
-            }
-            let perm: Vec<PathBuf> = failed
-                .iter()
-                .filter(|(_, m)| ops::is_permission_error(m))
-                .filter_map(|(p, _)| p.clone())
-                .collect();
-            if !perm.is_empty() && perm.len() == failed.len() {
-                if let Some(dest_local) = dest.path() {
-                    let mut v = perm;
-                    v.push(dest_local);
-                    ask_admin(
-                        &win_c,
-                        "Se necesita permiso de administrador",
-                        "Sin permiso para completar la operación.\n\n¿Reintentar como administrador?",
-                        if cut { "move" } else { "copy" },
-                        v,
-                    );
-                } else {
-                    show_error(&win_c, &format!("No se pudo completar:\n{}", failed[0].1));
-                }
-            } else {
-                show_error(&win_c, &format!("No se pudo completar:\n{}", failed[0].1));
-            }
-            r();
-        },
-    );
+        }
+    });
 }
 
 fn toggle_view(state: &Rc<RefCell<State>>, ui: &Ui, save: &Rc<dyn Fn()>) {
@@ -2683,14 +3334,18 @@ fn toggle_view(state: &Rc<RefCell<State>>, ui: &Ui, save: &Rc<dyn Fn()>) {
     save();
 }
 
-fn apply_icon_size(state: &Rc<RefCell<State>>, ui: &Ui) {
+fn apply_icon_size(state: &Rc<RefCell<State>>, ui: &Ui, thumbs: &ThumbCache) {
     let size = state.borrow().icon_size;
     ui.list_view.set_factory(Some(&list_factory(
         ui.selection.clone(),
         (size / 2).max(28),
+        thumbs.clone(),
     )));
-    ui.grid_view
-        .set_factory(Some(&grid_factory(ui.selection.clone(), size)));
+    ui.grid_view.set_factory(Some(&grid_factory(
+        ui.selection.clone(),
+        size,
+        thumbs.clone(),
+    )));
 }
 
 fn add_actions(
@@ -2700,6 +3355,7 @@ fn add_actions(
     sidebar: &Sidebar,
     save_cfg: &Rc<dyn Fn()>,
     ui: &Ui,
+    thumbs: &ThumbCache,
 ) {
     let mk = |name: &str| gio::SimpleAction::new(name, None);
 
@@ -2747,6 +3403,14 @@ fn add_actions(
         a_paste.connect_activate(move |_, _| start_paste(&st, &win, &r));
     }
     window.add_action(&a_paste);
+
+    let a_preview = mk("preview");
+    {
+        let win = window.clone();
+        let sel = ui.selection.clone();
+        a_preview.connect_activate(move |_, _| preview_selection(&win, &sel));
+    }
+    window.add_action(&a_preview);
 
     let a_connect = mk("connect-network");
     {
@@ -2827,10 +3491,11 @@ fn add_actions(
             let ui_c = ui.clone();
             let save = save_cfg.clone();
             let r = refresh.clone();
+            let thumbs_c = thumbs.clone();
             a.connect_activate(move |_, _| {
                 st.borrow_mut().icon_size = size;
                 save();
-                apply_icon_size(&st, &ui_c);
+                apply_icon_size(&st, &ui_c, &thumbs_c);
                 r();
             });
         }
@@ -3011,6 +3676,8 @@ fn prompt_name<F>(
             ("Aceptar", gtk::ResponseType::Accept),
         ],
     );
+    dlg.set_default_size(360, -1);
+    dlg.set_resizable(false);
     let content = dlg.content_area();
     let lbl = gtk::Label::new(Some(label));
     lbl.set_halign(gtk::Align::Start);
@@ -3019,6 +3686,7 @@ fn prompt_name<F>(
     lbl.set_margin_top(12);
     let entry = gtk::Entry::new();
     entry.set_text(initial);
+    entry.set_width_chars(28);
     entry.set_margin_start(12);
     entry.set_margin_end(12);
     entry.set_margin_bottom(12);
@@ -3048,9 +3716,10 @@ mod tests {
 
     #[test]
     fn uri_encoding() {
-        assert_eq!(encode_uri_part("mi carpeta"), "mi%20carpeta");
-        assert_eq!(encode_uri_part("usuario@host"), "usuario%40host");
-        assert_eq!(encode_uri_part("nas.local:445"), "nas.local:445");
+        assert_eq!(encode_uri_component("mi carpeta"), "mi%20carpeta");
+        assert_eq!(encode_uri_component("usuario@host"), "usuario%40host");
+        assert_eq!(encode_uri_path_segment("mi%20carpeta"), "mi%20carpeta");
+        assert_eq!(encode_uri_path_segment("mi carpeta"), "mi%20carpeta");
     }
 
     #[test]
@@ -3096,5 +3765,66 @@ mod tests {
             Some("ftp://nas.local/dir")
         );
         assert_eq!(gvfs_display("/home/user/Documentos"), None);
+    }
+
+    #[test]
+    fn network_uri_building() {
+        assert_eq!(
+            build_network_uri("smb", "192.168.1.10", "public", "").unwrap(),
+            "smb://192.168.1.10/public"
+        );
+        assert_eq!(
+            build_network_uri("smb", "smb://192.168.1.10/public", "", "").unwrap(),
+            "smb://192.168.1.10/public"
+        );
+        assert_eq!(
+            build_network_uri("smb", "smb://usuario@192.168.1.10/public", "", "").unwrap(),
+            "smb://usuario@192.168.1.10/public"
+        );
+        assert_eq!(
+            build_network_uri("smb", "192.168.1.10", "mi carpeta/docs", "juan perez").unwrap(),
+            "smb://juan%20perez@192.168.1.10/mi%20carpeta/docs"
+        );
+        assert_eq!(
+            build_network_uri("smb", "\\\\192.168.1.10\\public", "", "").unwrap(),
+            "smb://192.168.1.10/public"
+        );
+        assert_eq!(
+            build_network_uri("smb", "192.168.1.10/compartida", "", "").unwrap(),
+            "smb://192.168.1.10/compartida"
+        );
+        assert!(build_network_uri("smb", "", "public", "").is_err());
+    }
+
+    #[test]
+    fn network_uri_normalization() {
+        assert_eq!(
+            normalize_network_uri("smb://nas/mi carpeta").as_deref(),
+            Some("smb://nas/mi%20carpeta")
+        );
+        assert_eq!(
+            normalize_network_uri("cifs://nas/public").as_deref(),
+            Some("smb://nas/public")
+        );
+        let unc = location_from_text("\\\\nas\\public");
+        assert_eq!(unc.uri().trim_end_matches('/'), "smb://nas/public");
+    }
+
+    #[test]
+    fn gvfs_mount_uris() {
+        let p =
+            "/run/user/1000/gvfs/smb-share:server=192.168.100.26,share=mi%20carpeta/carpeta%20uno";
+        assert_eq!(
+            gvfs_uri(p).as_deref(),
+            Some("smb://192.168.100.26/mi%20carpeta/carpeta%20uno")
+        );
+        assert_eq!(
+            gvfs_display(p).as_deref(),
+            Some("smb://192.168.100.26/mi carpeta/carpeta uno")
+        );
+        assert_eq!(
+            network_uri_key("smb://user@nas/public/"),
+            "smb://nas/public"
+        );
     }
 }

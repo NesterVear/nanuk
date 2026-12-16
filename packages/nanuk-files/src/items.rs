@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 
-use gtk::{gio, glib};
+use gtk::gio;
+
+use gtk::glib;
 use gtk::glib::subclass::prelude::*;
 
 mod imp {
@@ -17,6 +19,7 @@ mod imp {
         pub perms: RefCell<String>,
         pub is_dir: RefCell<bool>,
         pub hidden: RefCell<bool>,
+        pub is_image: RefCell<bool>,
         pub icon: RefCell<Option<gio::Icon>>,
     }
 
@@ -45,6 +48,7 @@ impl FileItem {
         perms: &str,
         is_dir: bool,
         hidden: bool,
+        is_image: bool,
         icon: Option<gio::Icon>,
     ) -> Self {
         let o: Self = glib::Object::new();
@@ -58,6 +62,7 @@ impl FileItem {
         *imp.perms.borrow_mut() = perms.to_string();
         *imp.is_dir.borrow_mut() = is_dir;
         *imp.hidden.borrow_mut() = hidden;
+        *imp.is_image.borrow_mut() = is_image;
         *imp.icon.borrow_mut() = icon;
         o
     }
@@ -88,6 +93,9 @@ impl FileItem {
     }
     pub fn is_hidden(&self) -> bool {
         *self.imp().hidden.borrow()
+    }
+    pub fn is_image(&self) -> bool {
+        *self.imp().is_image.borrow()
     }
     pub fn icon(&self) -> Option<gio::Icon> {
         self.imp().icon.borrow().clone()

@@ -9,7 +9,7 @@ use gtk::glib;
 use gtk::prelude::*;
 
 const ATTRS: &str = "standard::name,standard::type,standard::size,\
-    standard::is-hidden,standard::icon,standard::symlink-target,\
+    standard::content-type,standard::is-hidden,standard::icon,standard::symlink-target,\
     time::modified,unix::mode,unix::uid";
 
 pub struct Entry {
@@ -17,16 +17,44 @@ pub struct Entry {
     pub file: gio::File,
     pub is_dir: bool,
     pub hidden: bool,
+    pub is_image: bool,
     pub size: i64,
     pub modified: i64,
     pub perms: String,
     pub icon: Option<gio::Icon>,
 }
 
+fn is_image_type(content_type: &str, name: &str) -> bool {
+    if content_type.starts_with("image/") {
+        return true;
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tif"
+            | "tiff"
+            | "svg"
+            | "avif"
+            | "heic"
+            | "heif"
+            | "ico"
+            | "jxl"
+    )
+}
+
 fn entry_from_info(enumerator: &gio::FileEnumerator, info: &gio::FileInfo) -> Entry {
     let name = info.name().to_string_lossy().into_owned();
     let ftype = info.file_type();
-    let is_dir = ftype == gio::FileType::Directory;
+    let is_dir = matches!(ftype, gio::FileType::Directory | gio::FileType::Mountable);
     let file = enumerator.child(info);
     let display_name = if ftype == gio::FileType::SymbolicLink {
         match info.symlink_target() {
@@ -45,11 +73,17 @@ fn entry_from_info(enumerator: &gio::FileEnumerator, info: &gio::FileInfo) -> En
     } else {
         String::from("?????????")
     };
+    let content_type = info
+        .content_type()
+        .map(|c| c.to_string())
+        .unwrap_or_default();
+    let is_image = !is_dir && is_image_type(&content_type, &name);
     Entry {
         name: display_name,
         file,
         is_dir,
         hidden: info.is_hidden() || name.starts_with('.'),
+        is_image,
         size: info.size(),
         modified,
         perms,
