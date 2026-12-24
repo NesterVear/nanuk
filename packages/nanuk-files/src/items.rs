@@ -20,6 +20,7 @@ mod imp {
         pub is_dir: RefCell<bool>,
         pub hidden: RefCell<bool>,
         pub is_image: RefCell<bool>,
+        pub content_type: RefCell<String>,
         pub icon: RefCell<Option<gio::Icon>>,
     }
 
@@ -49,6 +50,7 @@ impl FileItem {
         is_dir: bool,
         hidden: bool,
         is_image: bool,
+        content_type: &str,
         icon: Option<gio::Icon>,
     ) -> Self {
         let o: Self = glib::Object::new();
@@ -63,6 +65,7 @@ impl FileItem {
         *imp.is_dir.borrow_mut() = is_dir;
         *imp.hidden.borrow_mut() = hidden;
         *imp.is_image.borrow_mut() = is_image;
+        *imp.content_type.borrow_mut() = content_type.to_string();
         *imp.icon.borrow_mut() = icon;
         o
     }
@@ -96,6 +99,9 @@ impl FileItem {
     }
     pub fn is_image(&self) -> bool {
         *self.imp().is_image.borrow()
+    }
+    pub fn content_type(&self) -> String {
+        self.imp().content_type.borrow().clone()
     }
     pub fn icon(&self) -> Option<gio::Icon> {
         self.imp().icon.borrow().clone()

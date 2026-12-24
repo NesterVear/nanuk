@@ -52,7 +52,6 @@ libsecret
 firefox
 
 # Archivos y visores
-sushi
 gvfs
 gvfs-mtp
 gvfs-smb

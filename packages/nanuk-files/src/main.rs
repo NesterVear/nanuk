@@ -1,5 +1,6 @@
 mod items;
 mod ops;
+mod preview;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -18,10 +19,6 @@ const HELPER_NAME: &str = "org.nanuk.Files.Helper";
 const HELPER_PATH: &str = "/org/nanuk/Files/Helper";
 const HELPER_IFACE: &str = "org.nanuk.Files.Helper";
 const POLKIT_ACTION: &str = "org.nanuk.files.privileged";
-
-const PREVIEWER_NAME: &str = "org.gnome.NautilusPreviewer";
-const PREVIEWER_PATH: &str = "/org/gnome/NautilusPreviewer";
-const PREVIEWER_IFACE: &str = "org.gnome.NautilusPreviewer2";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortKey {
@@ -91,6 +88,7 @@ struct State {
     list_cancel: Option<gio::Cancellable>,
     nav_gen: u64,
     icon_size: i32,
+    preview: preview::PreviewController,
 }
 
 #[derive(Clone)]
@@ -102,6 +100,9 @@ struct CachedEntry {
 struct SelectedItem {
     file: gio::File,
     is_dir: bool,
+    name: String,
+    content_type: String,
+    icon: Option<gio::Icon>,
 }
 
 #[derive(Clone)]
@@ -982,6 +983,7 @@ fn build_ui(app: &adw::Application) {
         list_cancel: None,
         nav_gen: 0,
         icon_size: cfg.icon_size,
+        preview: preview::PreviewController::new(),
     }));
 
     let window = adw::ApplicationWindow::builder()
@@ -1423,7 +1425,7 @@ fn build_ui(app: &adw::Application) {
                 && !path_entry_c.has_focus()
                 && !search_c.has_focus()
             {
-                preview_selection(&win, &sel);
+                preview_selection(&win, &sel, &st);
                 return glib::Propagation::Stop;
             }
             if keyval == Key::Delete || keyval == Key::KP_Delete {
@@ -1968,6 +1970,7 @@ fn refresh_dir(state: &Rc<RefCell<State>>, ui: &Ui, win: &adw::ApplicationWindow
                             e.is_dir,
                             e.hidden,
                             e.is_image,
+                            &e.content_type,
                             e.icon,
                         ),
                     });
@@ -2016,6 +2019,9 @@ fn selected_items(sel: &gtk::MultiSelection) -> Vec<SelectedItem> {
                     out.push(SelectedItem {
                         file: gio::File::for_uri(&fi.uri()),
                         is_dir: fi.is_dir(),
+                        name: fi.name(),
+                        content_type: fi.content_type(),
+                        icon: fi.icon(),
                     });
                 }
             }
@@ -2028,49 +2034,24 @@ fn selected_files(sel: &gtk::MultiSelection) -> Vec<gio::File> {
     selected_items(sel).into_iter().map(|i| i.file).collect()
 }
 
-fn show_preview(win: &adw::ApplicationWindow, uri: String) {
-    let win = win.clone();
-    gio::bus_get(
-        gio::BusType::Session,
-        None::<&gio::Cancellable>,
-        move |res| {
-            let conn = match res {
-                Ok(c) => c,
-                Err(e) => {
-                    show_error(&win, &format!("No se pudo abrir la vista previa:\n{e}"));
-                    return;
-                }
-            };
-            let params = (uri, String::new(), true, String::new()).to_variant();
-            conn.call(
-                Some(PREVIEWER_NAME),
-                PREVIEWER_PATH,
-                PREVIEWER_IFACE,
-                "ShowFile",
-                Some(&params),
-                None,
-                gio::DBusCallFlags::NONE,
-                30_000,
-                None::<&gio::Cancellable>,
-                move |res| {
-                    if let Err(e) = res {
-                        show_error(
-                            &win,
-                            &format!(
-                                "No se pudo abrir la vista previa (¿está instalado sushi?):\n{e}"
-                            ),
-                        );
-                    }
-                },
-            );
-        },
-    );
-}
-
-fn preview_selection(win: &adw::ApplicationWindow, sel: &gtk::MultiSelection) {
+fn preview_selection(
+    win: &adw::ApplicationWindow,
+    sel: &gtk::MultiSelection,
+    state: &Rc<RefCell<State>>,
+) {
     let items = selected_items(sel);
     if let Some(item) = items.first() {
-        show_preview(win, item.file.uri().to_string());
+        let ctrl = state.borrow().preview.clone();
+        ctrl.show(
+            win,
+            preview::Request {
+                uri: item.file.uri().to_string(),
+                name: item.name.clone(),
+                content_type: item.content_type.clone(),
+                is_dir: item.is_dir,
+                icon: item.icon.clone(),
+            },
+        );
     }
 }
 
@@ -2263,7 +2244,7 @@ fn ask_admin(
     dlg.show();
 }
 
-fn show_error(win: &adw::ApplicationWindow, msg: &str) {
+fn show_error(win: &impl IsA<gtk::Window>, msg: &str) {
     let dlg = gtk::MessageDialog::new(
         Some(win),
         gtk::DialogFlags::MODAL,
@@ -2983,6 +2964,13 @@ fn show_context_menu(
             }),
         );
         let win_c = win.clone();
+        let st = state.clone();
+        let sel_c = sel.clone();
+        add_btn(
+            "Vista previa",
+            Box::new(move || preview_selection(&win_c, &sel_c, &st)),
+        );
+        let win_c = win.clone();
         let r = refresh.clone();
         let it = items[0].clone();
         add_btn(
@@ -3406,9 +3394,10 @@ fn add_actions(
 
     let a_preview = mk("preview");
     {
+        let st = state.clone();
         let win = window.clone();
         let sel = ui.selection.clone();
-        a_preview.connect_activate(move |_, _| preview_selection(&win, &sel));
+        a_preview.connect_activate(move |_, _| preview_selection(&win, &sel, &st));
     }
     window.add_action(&a_preview);
 
