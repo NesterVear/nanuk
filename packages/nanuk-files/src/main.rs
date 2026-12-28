@@ -812,11 +812,45 @@ fn is_system_mount_path(p: &Path) -> bool {
         || s.starts_with("/dev/")
 }
 
+fn is_external_volume_uri(uri: &str) -> bool {
+    match uri.split_once("://") {
+        Some((scheme, _)) => !scheme.is_empty() && scheme != "file" && !is_network_uri(uri),
+        None => false,
+    }
+}
+
+fn external_volume_uri(volume: &gio::Volume) -> Option<String> {
+    let root = volume.activation_root()?;
+    let uri = root.uri().to_string();
+    if is_external_volume_uri(&uri) {
+        Some(uri)
+    } else {
+        None
+    }
+}
+
+fn resolve_mount_for_volume(volume: &gio::Volume) -> Option<gio::Mount> {
+    if let Some(mount) = volume.get_mount() {
+        return Some(mount);
+    }
+    if external_volume_uri(volume).is_some() {
+        if let Some(root) = volume.activation_root() {
+            if let Ok(mount) = root.find_enclosing_mount(None::<&gio::Cancellable>) {
+                return Some(mount);
+            }
+        }
+    }
+    None
+}
+
 fn volume_is_removable(volume: &gio::Volume) -> bool {
     if let Some(drive) = volume.drive() {
         if drive.is_removable() || drive.is_media_removable() {
             return true;
         }
+    }
+    if external_volume_uri(volume).is_some() {
+        return true;
     }
     if let Some(mount) = volume.get_mount() {
         if let Some(path) = mount.root().path() {
@@ -856,14 +890,17 @@ fn removable_devices() -> Vec<RemovableDevice> {
         if !volume_is_removable(&volume) {
             continue;
         }
-        let mount = volume.get_mount();
+        let external = external_volume_uri(&volume).is_some();
+        let mount = resolve_mount_for_volume(&volume);
         let file = mount
             .as_ref()
             .map(|m| m.root())
             .or_else(|| volume.activation_root());
-        if let Some(path) = file.as_ref().and_then(|f| f.path()) {
-            if is_system_mount_path(&path) {
-                continue;
+        if !external {
+            if let Some(path) = file.as_ref().and_then(|f| f.path()) {
+                if is_system_mount_path(&path) {
+                    continue;
+                }
             }
         }
         let key = match mount.as_ref() {
@@ -927,6 +964,10 @@ fn open_device<F: FnOnce(gio::File) + 'static>(
         return;
     }
     if let Some(volume) = dev.volume.clone() {
+        if let Some(mount) = resolve_mount_for_volume(&volume) {
+            open_location(mount.root(), win, on_ready);
+            return;
+        }
         if volume.can_mount() {
             let op = gtk::MountOperation::new(Some(win));
             let win_c = win.clone();
@@ -937,8 +978,7 @@ fn open_device<F: FnOnce(gio::File) + 'static>(
                 None::<&gio::Cancellable>,
                 move |res| match res {
                     Ok(()) => {
-                        let file = vol_c
-                            .get_mount()
+                        let file = resolve_mount_for_volume(&vol_c)
                             .map(|m| m.root())
                             .or_else(|| vol_c.activation_root());
                         match file {
@@ -947,8 +987,7 @@ fn open_device<F: FnOnce(gio::File) + 'static>(
                         }
                     }
                     Err(e) if e.matches(gio::IOErrorEnum::AlreadyMounted) => {
-                        if let Some(f) = vol_c
-                            .get_mount()
+                        if let Some(f) = resolve_mount_for_volume(&vol_c)
                             .map(|m| m.root())
                             .or_else(|| vol_c.activation_root())
                         {
@@ -4228,6 +4267,15 @@ mod tests {
         assert!(is_system_mount_path(Path::new("/run/user/1000/gvfs")));
         assert!(!is_system_mount_path(Path::new("/run/media/ana/USB")));
         assert!(!is_system_mount_path(Path::new("/media/ana/USB")));
+    }
+
+    #[test]
+    fn external_device_uris() {
+        assert!(is_external_volume_uri("mtp://MediaTek_Oilsky_M308_0123456789ABCDEF/"));
+        assert!(is_external_volume_uri("gphoto2://[usb:001,002]/"));
+        assert!(!is_external_volume_uri("file:///run/media/ana/USB"));
+        assert!(!is_external_volume_uri("smb://nas/public"));
+        assert!(!is_external_volume_uri("/run/media/ana/USB"));
     }
 
     #[test]

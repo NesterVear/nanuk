@@ -78,7 +78,7 @@ hace falta reiniciar o cerrar sesión.
 | Saber si hay versión nueva de Nanuk | el icono 󰓦 de la barra (sale solo) o `nanuk check` |
 | Seguir lo último (`main`) en vez de `estable` | `echo main > ~/.config/nanuk/user/channel` (bórralo para volver) |
 | Ver una imagen, PDF o documento sin abrirlo | Nanuk Files: selecciónalo y pulsa `Espacio` (o menú → *Vista previa*) |
-| Conectar una USB                    | Nanuk Files: aparece en la barra lateral (*Dispositivos*) en cuanto se conecta; clic para abrir, clic derecho → *Desmontar* |
+| Conectar una USB o un dispositivo MTP | Nanuk Files: aparece en la barra lateral (*Dispositivos*) en cuanto se conecta; clic para abrir, clic derecho → *Desmontar* |
 | Ver todos los atajos de teclado    | `nanuk keys` o `SUPER+K`                          |
 | Cambiar el fondo de pantalla       | `nanuk bg` (lista), `nanuk bg 3`, `SUPER+SHIFT+B` rota; los tuyos en `user/backgrounds/` |
 | Añadir una app web (Brave, ventana propia) | `nanuk webapp add "Nombre" https://url` (y un atajo en `user/hypr/bindings.lua` si quieres) |
