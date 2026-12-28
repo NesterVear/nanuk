@@ -89,6 +89,7 @@ struct State {
     nav_gen: u64,
     icon_size: i32,
     preview: preview::PreviewController,
+    volume_monitor: gio::VolumeMonitor,
 }
 
 #[derive(Clone)]
@@ -781,6 +782,255 @@ fn current_network_uris(state: &Rc<RefCell<State>>) -> Vec<String> {
     out
 }
 
+#[derive(Clone)]
+struct RemovableDevice {
+    label: String,
+    icon: gio::Icon,
+    file: Option<gio::File>,
+    mount: Option<gio::Mount>,
+    volume: Option<gio::Volume>,
+}
+
+fn is_media_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    s.starts_with("/run/media/") || s.starts_with("/media/")
+}
+
+fn is_system_mount_path(p: &Path) -> bool {
+    let home = home_dir();
+    if p == Path::new("/") || home.starts_with(p) {
+        return true;
+    }
+    let s = p.to_string_lossy();
+    matches!(
+        s.as_ref(),
+        "/boot" | "/boot/efi" | "/usr" | "/var" | "/etc" | "/proc" | "/sys" | "/dev"
+            | "/tmp" | "/opt" | "/srv" | "/run" | "/run/user"
+    ) || s.starts_with("/run/user/")
+        || s.starts_with("/proc/")
+        || s.starts_with("/sys/")
+        || s.starts_with("/dev/")
+}
+
+fn volume_is_removable(volume: &gio::Volume) -> bool {
+    if let Some(drive) = volume.drive() {
+        if drive.is_removable() || drive.is_media_removable() {
+            return true;
+        }
+    }
+    if let Some(mount) = volume.get_mount() {
+        if let Some(path) = mount.root().path() {
+            return is_media_path(&path) && !is_system_mount_path(&path);
+        }
+    }
+    false
+}
+
+fn mount_is_removable(mount: &gio::Mount) -> bool {
+    if mount.is_shadowed() || mount_network_uri(mount).is_some() {
+        return false;
+    }
+    let root = mount.root();
+    let Some(path) = root.path() else {
+        return false;
+    };
+    if is_system_mount_path(&path) {
+        return false;
+    }
+    if is_media_path(&path) {
+        return true;
+    }
+    mount
+        .volume()
+        .and_then(|v| v.drive())
+        .map(|d| d.is_removable() || d.is_media_removable())
+        .unwrap_or(false)
+}
+
+fn removable_devices() -> Vec<RemovableDevice> {
+    let mon = gio::VolumeMonitor::get();
+    let mut out: Vec<RemovableDevice> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for volume in mon.volumes() {
+        if !volume_is_removable(&volume) {
+            continue;
+        }
+        let mount = volume.get_mount();
+        let file = mount
+            .as_ref()
+            .map(|m| m.root())
+            .or_else(|| volume.activation_root());
+        if let Some(path) = file.as_ref().and_then(|f| f.path()) {
+            if is_system_mount_path(&path) {
+                continue;
+            }
+        }
+        let key = match mount.as_ref() {
+            Some(m) => m.root().uri().to_string(),
+            None => format!(
+                "volume:{}:{}",
+                volume.name(),
+                volume.uuid().map(|u| u.to_string()).unwrap_or_default()
+            ),
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(RemovableDevice {
+            label: volume.name().to_string(),
+            icon: volume.icon(),
+            file,
+            mount,
+            volume: Some(volume),
+        });
+    }
+
+    for mount in mon.mounts() {
+        if !mount_is_removable(&mount) {
+            continue;
+        }
+        let root = mount.root();
+        let key = root.uri().to_string();
+        if !seen.insert(key) {
+            continue;
+        }
+        let volume = mount.volume();
+        let label = volume
+            .as_ref()
+            .map(|v| v.name().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| mount.name().to_string());
+        out.push(RemovableDevice {
+            label,
+            icon: volume
+                .as_ref()
+                .map(|v| v.icon())
+                .unwrap_or_else(|| mount.icon()),
+            file: Some(root),
+            mount: Some(mount),
+            volume,
+        });
+    }
+
+    out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    out
+}
+
+fn open_device<F: FnOnce(gio::File) + 'static>(
+    dev: &RemovableDevice,
+    win: &adw::ApplicationWindow,
+    on_ready: F,
+) {
+    if let Some(mount) = dev.mount.clone() {
+        open_location(mount.root(), win, on_ready);
+        return;
+    }
+    if let Some(volume) = dev.volume.clone() {
+        if volume.can_mount() {
+            let op = gtk::MountOperation::new(Some(win));
+            let win_c = win.clone();
+            let vol_c = volume.clone();
+            volume.mount(
+                gio::MountMountFlags::NONE,
+                Some(&op),
+                None::<&gio::Cancellable>,
+                move |res| match res {
+                    Ok(()) => {
+                        let file = vol_c
+                            .get_mount()
+                            .map(|m| m.root())
+                            .or_else(|| vol_c.activation_root());
+                        match file {
+                            Some(f) => on_ready(f),
+                            None => show_error(&win_c, "No se pudo abrir el dispositivo"),
+                        }
+                    }
+                    Err(e) if e.matches(gio::IOErrorEnum::AlreadyMounted) => {
+                        if let Some(f) = vol_c
+                            .get_mount()
+                            .map(|m| m.root())
+                            .or_else(|| vol_c.activation_root())
+                        {
+                            on_ready(f);
+                        }
+                    }
+                    Err(e) => {
+                        show_error(&win_c, &format!("No se pudo montar el dispositivo:\n{e}"));
+                    }
+                },
+            );
+            return;
+        }
+    }
+    if let Some(file) = dev.file.clone() {
+        open_location(file, win, on_ready);
+    }
+}
+
+fn finish_unmount(
+    res: Result<(), glib::Error>,
+    label: &str,
+    win: &adw::ApplicationWindow,
+    sidebar: &Sidebar,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+) {
+    if let Err(e) = res {
+        show_error(win, &format!("No se pudo desmontar {label}:\n{e}"));
+    }
+    populate_sidebar(sidebar, state, refresh, win);
+    refresh();
+}
+
+fn unmount_device(
+    dev: &RemovableDevice,
+    win: &adw::ApplicationWindow,
+    sidebar: &Sidebar,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+) {
+    let Some(mount) = dev.mount.clone() else {
+        return;
+    };
+    if let Some(root) = mount.root().path() {
+        let cur = state.borrow().current.clone();
+        if cur
+            .path()
+            .map(|p| p == root || p.starts_with(&root))
+            .unwrap_or(false)
+        {
+            navigate_to(state, gio::File::for_path(home_dir()));
+            refresh();
+        }
+    }
+    let label = dev.label.clone();
+    let op = gtk::MountOperation::new(Some(win));
+    if let Some(volume) = dev.volume.clone().filter(|v| v.can_eject()) {
+        let win_c = win.clone();
+        let sb = sidebar.clone();
+        let st = state.clone();
+        let r = refresh.clone();
+        volume.eject_with_operation(
+            gio::MountUnmountFlags::NONE,
+            Some(&op),
+            None::<&gio::Cancellable>,
+            move |res| finish_unmount(res, &label, &win_c, &sb, &st, &r),
+        );
+    } else {
+        let win_c = win.clone();
+        let sb = sidebar.clone();
+        let st = state.clone();
+        let r = refresh.clone();
+        mount.unmount_with_operation(
+            gio::MountUnmountFlags::NONE,
+            Some(&op),
+            None::<&gio::Cancellable>,
+            move |res| finish_unmount(res, &label, &win_c, &sb, &st, &r),
+        );
+    }
+}
+
 fn find_mount_for_uri(uri: &str) -> Option<gio::Mount> {
     let base = network_uri_key(uri);
     let mon = gio::VolumeMonitor::get();
@@ -984,6 +1234,7 @@ fn build_ui(app: &adw::Application) {
         nav_gen: 0,
         icon_size: cfg.icon_size,
         preview: preview::PreviewController::new(),
+        volume_monitor: gio::VolumeMonitor::get(),
     }));
 
     let window = adw::ApplicationWindow::builder()
@@ -1531,7 +1782,7 @@ fn build_ui(app: &adw::Application) {
         let r = refresh.clone();
         let sb = sidebar.clone();
         let win = window.clone();
-        let mon = gio::VolumeMonitor::get();
+        let mon = state.borrow().volume_monitor.clone();
         mon.connect_mount_added(move |_, _| {
             populate_sidebar(&sb, &st, &r, &win);
         });
@@ -1541,22 +1792,30 @@ fn build_ui(app: &adw::Application) {
         let r = refresh.clone();
         let sb = sidebar.clone();
         let win = window.clone();
-        let mon = gio::VolumeMonitor::get();
+        let mon = state.borrow().volume_monitor.clone();
         mon.connect_mount_removed(move |_, m| {
-            if let Some(uri) = mount_network_uri(m) {
+            let cur_file = st.borrow().current.clone();
+            let left_current = if let Some(uri) = mount_network_uri(m) {
                 let base = network_uri_key(&uri);
-                let cur_file = st.borrow().current.clone();
                 let cur_uri = cur_file
                     .path()
                     .and_then(|p| gvfs_uri(&p.display().to_string()))
                     .unwrap_or_else(|| cur_file.uri().to_string());
                 let cur = network_uri_key(&cur_uri);
-                if cur == base || cur.starts_with(&format!("{base}/")) {
-                    navigate_to(&st, gio::File::for_path(home_dir()));
-                    r();
-                }
-                populate_sidebar(&sb, &st, &r, &win);
+                cur == base || cur.starts_with(&format!("{base}/"))
+            } else if let Some(root) = m.root().path() {
+                cur_file
+                    .path()
+                    .map(|p| p == root || p.starts_with(&root))
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if left_current {
+                navigate_to(&st, gio::File::for_path(home_dir()));
+                r();
             }
+            populate_sidebar(&sb, &st, &r, &win);
         });
     }
     {
@@ -1564,11 +1823,39 @@ fn build_ui(app: &adw::Application) {
         let r = refresh.clone();
         let sb = sidebar.clone();
         let win = window.clone();
-        let mon = gio::VolumeMonitor::get();
-        mon.connect_mount_changed(move |_, m| {
-            if mount_network_uri(m).is_some() {
-                populate_sidebar(&sb, &st, &r, &win);
-            }
+        let mon = state.borrow().volume_monitor.clone();
+        mon.connect_mount_changed(move |_, _| {
+            populate_sidebar(&sb, &st, &r, &win);
+        });
+    }
+    {
+        let st = state.clone();
+        let r = refresh.clone();
+        let sb = sidebar.clone();
+        let win = window.clone();
+        let mon = state.borrow().volume_monitor.clone();
+        mon.connect_volume_added(move |_, _| {
+            populate_sidebar(&sb, &st, &r, &win);
+        });
+    }
+    {
+        let st = state.clone();
+        let r = refresh.clone();
+        let sb = sidebar.clone();
+        let win = window.clone();
+        let mon = state.borrow().volume_monitor.clone();
+        mon.connect_volume_removed(move |_, _| {
+            populate_sidebar(&sb, &st, &r, &win);
+        });
+    }
+    {
+        let st = state.clone();
+        let r = refresh.clone();
+        let sb = sidebar.clone();
+        let win = window.clone();
+        let mon = state.borrow().volume_monitor.clone();
+        mon.connect_volume_changed(move |_, _| {
+            populate_sidebar(&sb, &st, &r, &win);
         });
     }
 
@@ -2348,6 +2635,20 @@ fn xdg_dir(dir: glib::UserDirectory, fallback: &str) -> Option<PathBuf> {
     }
 }
 
+fn add_sidebar_header(sidebar: &Sidebar, text: &str) {
+    let header = gtk::ListBoxRow::new();
+    header.set_activatable(false);
+    header.set_selectable(false);
+    let l = gtk::Label::new(Some(text));
+    l.set_halign(gtk::Align::Start);
+    l.set_margin_start(12);
+    l.set_margin_top(10);
+    l.set_margin_bottom(4);
+    l.add_css_class("dim-label");
+    header.set_child(Some(&l));
+    sidebar.list.append(&header);
+}
+
 fn add_sidebar_row(
     sidebar: &Sidebar,
     icon_name: &str,
@@ -2466,6 +2767,124 @@ fn add_sidebar_row(
     sidebar.list.append(&row);
 }
 
+fn add_device_row(
+    sidebar: &Sidebar,
+    dev: &RemovableDevice,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+    win: &adw::ApplicationWindow,
+) {
+    let row = gtk::ListBoxRow::new();
+    let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    b.add_css_class("sidebar-row");
+    b.set_margin_start(14);
+    b.set_margin_end(14);
+    b.set_margin_top(10);
+    b.set_margin_bottom(10);
+    let icon = gtk::Image::from_gicon(&dev.icon);
+    icon.set_pixel_size(28);
+    b.append(&icon);
+    let l = gtk::Label::new(Some(&dev.label));
+    l.set_halign(gtk::Align::Start);
+    l.set_hexpand(true);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    l.set_tooltip_text(Some(&dev.label));
+    l.add_css_class("sidebar-label");
+    b.append(&l);
+    row.set_child(Some(&b));
+
+    {
+        let dev_click = dev.clone();
+        let st = state.clone();
+        let r = refresh.clone();
+        let win_c = win.clone();
+        let sb = sidebar.clone();
+        let gesture = gtk::GestureClick::builder().button(1).build();
+        gesture.connect_released(move |_, _, _, _| {
+            let st2 = st.clone();
+            let r2 = r.clone();
+            let sb2 = sb.clone();
+            open_device(&dev_click, &win_c, move |f| {
+                navigate_to(&st2, f);
+                if sb2.split.is_collapsed() {
+                    sb2.split.set_show_sidebar(false);
+                }
+                r2();
+            });
+        });
+        row.add_controller(gesture);
+    }
+
+    if dev.mount.is_some() {
+        let dev_ctx = dev.clone();
+        let sb = sidebar.clone();
+        let st = state.clone();
+        let r = refresh.clone();
+        let win_c = win.clone();
+        let pop_gesture = gtk::GestureClick::builder().button(3).build();
+        pop_gesture.connect_pressed(move |g, _, x, y| {
+            let Some(w) = g.widget() else {
+                return;
+            };
+            let pop = gtk::Popover::new();
+            pop.set_parent(&w);
+            pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            let vb = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            vb.set_margin_start(4);
+            vb.set_margin_end(4);
+            vb.set_margin_top(4);
+            vb.set_margin_bottom(4);
+            let open_b = gtk::Button::with_label("Abrir");
+            {
+                let pop_c = pop.clone();
+                let dev_o = dev_ctx.clone();
+                let st_o = st.clone();
+                let r_o = r.clone();
+                let win_o = win_c.clone();
+                let sb_o = sb.clone();
+                open_b.connect_clicked(move |_| {
+                    pop_c.popdown();
+                    let st2 = st_o.clone();
+                    let r2 = r_o.clone();
+                    let sb2 = sb_o.clone();
+                    open_device(&dev_o, &win_o, move |f| {
+                        navigate_to(&st2, f);
+                        if sb2.split.is_collapsed() {
+                            sb2.split.set_show_sidebar(false);
+                        }
+                        r2();
+                    });
+                });
+            }
+            vb.append(&open_b);
+            let lbl = gtk::Label::new(Some(&dev_ctx.label));
+            lbl.set_margin_top(4);
+            lbl.set_margin_bottom(4);
+            lbl.add_css_class("dim-label");
+            vb.append(&lbl);
+            let unmount_b = gtk::Button::with_label("Desmontar");
+            {
+                let pop_c = pop.clone();
+                let dev_u = dev_ctx.clone();
+                let sb_c = sb.clone();
+                let st_u = st.clone();
+                let r_u = r.clone();
+                let win_u = win_c.clone();
+                unmount_b.connect_clicked(move |_| {
+                    pop_c.popdown();
+                    unmount_device(&dev_u, &win_u, &sb_c, &st_u, &r_u);
+                });
+            }
+            vb.append(&unmount_b);
+            pop.set_child(Some(&vb));
+            pop.popup();
+        });
+        row.add_controller(pop_gesture);
+    }
+
+    sidebar.list.append(&row);
+}
+
 fn populate_sidebar(
     sidebar: &Sidebar,
     state: &Rc<RefCell<State>>,
@@ -2521,19 +2940,17 @@ fn populate_sidebar(
         None,
     );
 
+    let devices = removable_devices();
+    if !devices.is_empty() {
+        add_sidebar_header(sidebar, "Dispositivos");
+        for dev in &devices {
+            add_device_row(sidebar, dev, state, refresh, win);
+        }
+    }
+
     let network = current_network_uris(state);
     if !network.is_empty() {
-        let header = gtk::ListBoxRow::new();
-        header.set_activatable(false);
-        header.set_selectable(false);
-        let l = gtk::Label::new(Some("Red"));
-        l.set_halign(gtk::Align::Start);
-        l.set_margin_start(12);
-        l.set_margin_top(10);
-        l.set_margin_bottom(4);
-        l.add_css_class("dim-label");
-        header.set_child(Some(&l));
-        sidebar.list.append(&header);
+        add_sidebar_header(sidebar, "Red");
         for uri in network {
             add_sidebar_row(
                 sidebar,
@@ -3797,6 +4214,20 @@ mod tests {
         );
         let unc = location_from_text("\\\\nas\\public");
         assert_eq!(unc.uri().trim_end_matches('/'), "smb://nas/public");
+    }
+
+    #[test]
+    fn removable_device_paths() {
+        assert!(is_media_path(Path::new("/run/media/ana/USB")));
+        assert!(is_media_path(Path::new("/media/ana/USB")));
+        assert!(!is_media_path(Path::new("/mnt/usb")));
+        assert!(!is_media_path(Path::new("/home/ana")));
+        assert!(is_system_mount_path(Path::new("/")));
+        assert!(is_system_mount_path(Path::new("/boot")));
+        assert!(is_system_mount_path(Path::new("/run/user")));
+        assert!(is_system_mount_path(Path::new("/run/user/1000/gvfs")));
+        assert!(!is_system_mount_path(Path::new("/run/media/ana/USB")));
+        assert!(!is_system_mount_path(Path::new("/media/ana/USB")));
     }
 
     #[test]
