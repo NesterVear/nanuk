@@ -71,9 +71,16 @@ fi
 ICONS_DIR="$HOME/.local/share/icons/Nanuk"
 ADWAITA_SYMBOLIC=/usr/share/icons/Adwaita/symbolic
 if [[ -d "$ADWAITA_SYMBOLIC" ]]; then
-  mkdir -p "$ICONS_DIR"
+  mkdir -p "$ICONS_DIR/extra"
   ln -sfn "$ADWAITA_SYMBOLIC" "$ICONS_DIR/symbolic"
-  icon_dirs=()
+  # Adwaita simbólico no trae los genéricos de archivo que GIO pide para
+  # vacíos, binarios desconocidos o inodos raros (application-x-generic,
+  # -zerosize, octet-stream, inode-x-generic): sin ellos GTK pinta
+  # image-missing. Se aliasan al genérico de texto.
+  for alias in application-x-generic application-x-zerosize application-octet-stream inode-x-generic; do
+    ln -sfn ../symbolic/mimetypes/text-x-generic-symbolic.svg "$ICONS_DIR/extra/$alias-symbolic.svg"
+  done
+  icon_dirs=(extra)
   for d in "$ADWAITA_SYMBOLIC"/*/; do icon_dirs+=("symbolic/$(basename "$d")"); done
   {
     printf '[Icon Theme]\nName=Nanuk\nComment=Simbólicos de Adwaita, monocromos (generado por 06-dotfiles.sh)\n'

@@ -82,6 +82,7 @@ struct State {
     clipboard_cut: bool,
     store_all: Vec<CachedEntry>,
     network: Vec<String>,
+    pinned: Vec<String>,
     sort_key: SortKey,
     sort_desc: bool,
     monitor: Option<(String, gio::FileMonitor)>,
@@ -586,6 +587,12 @@ struct Sidebar {
     split: adw::OverlaySplitView,
 }
 
+#[derive(Clone)]
+enum SidebarRemove {
+    Network(String),
+    Pinned(String),
+}
+
 fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -731,6 +738,32 @@ fn load_network_locations() -> Vec<String> {
 
 fn save_network_locations(list: &[String]) {
     let file = network_config_path();
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = list.join("\n") + "\n";
+    let _ = std::fs::write(file, body);
+}
+
+fn pinned_config_path() -> PathBuf {
+    config_dir().join("pinned-locations.txt")
+}
+
+fn load_pinned_locations() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(txt) = std::fs::read_to_string(pinned_config_path()) {
+        for line in txt.lines() {
+            let l = line.trim();
+            if !l.is_empty() && !l.starts_with('#') && !out.iter().any(|x| x == l) {
+                out.push(l.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn save_pinned_locations(list: &[String]) {
+    let file = pinned_config_path();
     if let Some(parent) = file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -1266,6 +1299,7 @@ fn build_ui(app: &adw::Application) {
         clipboard_cut: false,
         store_all: Vec::new(),
         network: load_network_locations(),
+        pinned: load_pinned_locations(),
         sort_key: cfg.sort_key,
         sort_desc: cfg.sort_desc,
         monitor: None,
@@ -1569,6 +1603,7 @@ fn build_ui(app: &adw::Application) {
 
     attach_drop_target(&list_view, &state, &refresh, &window);
     attach_drop_target(&grid_view, &state, &refresh, &window);
+    attach_sidebar_drop_target(&sidebar_sw, &sidebar, &state, &refresh, &window);
 
     {
         let st = state.clone();
@@ -2123,6 +2158,39 @@ fn file_display(file: &gio::File) -> String {
     } else {
         uri
     }
+}
+
+fn pinned_entry_from_path(path: &Path) -> String {
+    let ps = path.display().to_string();
+    gvfs_uri(&ps).unwrap_or(ps)
+}
+
+fn pinned_entry_text(file: &gio::File) -> String {
+    if let Some(p) = file.path() {
+        return pinned_entry_from_path(&p);
+    }
+    file.uri().to_string()
+}
+
+fn pinned_label(entry: &str) -> String {
+    if entry.contains("://") {
+        if is_network_uri(entry) {
+            return network_label(entry);
+        }
+        return file_display(&location_from_text(entry));
+    }
+    Path::new(entry)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| entry.to_string())
+}
+
+fn is_directory_file(file: &gio::File) -> bool {
+    if let Some(p) = file.path() {
+        return p.is_dir();
+    }
+    file.query_file_type(gio::FileQueryInfoFlags::NONE, None::<&gio::Cancellable>)
+        == gio::FileType::Directory
 }
 
 fn open_location<F: FnOnce(gio::File) + 'static>(
@@ -2696,7 +2764,7 @@ fn add_sidebar_row(
     state: &Rc<RefCell<State>>,
     refresh: &Rc<dyn Fn()>,
     win: &adw::ApplicationWindow,
-    network_uri: Option<String>,
+    remove: Option<SidebarRemove>,
 ) {
     let row = gtk::ListBoxRow::new();
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 12);
@@ -2735,14 +2803,18 @@ fn add_sidebar_row(
         });
     });
     row.add_controller(gesture);
-    if let Some(uri) = network_uri {
+    if let Some(remove) = remove {
         let sb = sidebar.clone();
         let st = state.clone();
         let r = refresh.clone();
         let win_c = win.clone();
         let label_c = label.to_string();
-        let pop_uri = uri.clone();
+        let remove_c = remove.clone();
         let file_c = file.clone();
+        let remove_txt = match &remove {
+            SidebarRemove::Network(_) => "Quitar de Red",
+            SidebarRemove::Pinned(_) => "Quitar de anclados",
+        };
         let pop_gesture = gtk::GestureClick::builder().button(3).build();
         pop_gesture.connect_pressed(move |g, _, x, y| {
             let Some(w) = g.widget() else {
@@ -2784,17 +2856,24 @@ fn add_sidebar_row(
             lbl.set_margin_bottom(4);
             lbl.add_css_class("dim-label");
             vb.append(&lbl);
-            let remove_b = gtk::Button::with_label("Quitar de Red");
+            let remove_b = gtk::Button::with_label(remove_txt);
             {
                 let pop_c = pop.clone();
-                let uri_c = pop_uri.clone();
+                let remove_c2 = remove_c.clone();
                 let sb_c = sb.clone();
                 let st_r = st.clone();
                 let r_r = r.clone();
                 let win_r = win_c.clone();
                 remove_b.connect_clicked(move |_| {
                     pop_c.popdown();
-                    remove_network_location(&st_r, &uri_c, &sb_c, &r_r, &win_r);
+                    match &remove_c2 {
+                        SidebarRemove::Network(uri) => {
+                            remove_network_location(&st_r, uri, &sb_c, &r_r, &win_r);
+                        }
+                        SidebarRemove::Pinned(entry) => {
+                            remove_pinned_location(&st_r, entry, &sb_c, &r_r, &win_r);
+                        }
+                    }
                 });
             }
             vb.append(&remove_b);
@@ -2979,6 +3058,25 @@ fn populate_sidebar(
         None,
     );
 
+    let pinned = state.borrow().pinned.clone();
+    if !pinned.is_empty() {
+        add_sidebar_header(sidebar, "Anclados");
+        for entry in pinned {
+            let label = pinned_label(&entry);
+            let file = location_from_text(&entry);
+            add_sidebar_row(
+                sidebar,
+                "folder-symbolic",
+                &label,
+                file,
+                state,
+                refresh,
+                win,
+                Some(SidebarRemove::Pinned(entry)),
+            );
+        }
+    }
+
     let devices = removable_devices();
     if !devices.is_empty() {
         add_sidebar_header(sidebar, "Dispositivos");
@@ -2999,7 +3097,7 @@ fn populate_sidebar(
                 state,
                 refresh,
                 win,
-                Some(uri),
+                Some(SidebarRemove::Network(uri)),
             );
         }
     }
@@ -3054,6 +3152,65 @@ fn remove_network_location(
             refresh();
         }
     }
+}
+
+fn remove_pinned_location(
+    state: &Rc<RefCell<State>>,
+    entry: &str,
+    sidebar: &Sidebar,
+    refresh: &Rc<dyn Fn()>,
+    win: &adw::ApplicationWindow,
+) {
+    {
+        let mut s = state.borrow_mut();
+        s.pinned.retain(|e| e != entry);
+        save_pinned_locations(&s.pinned);
+    }
+    populate_sidebar(sidebar, state, refresh, win);
+}
+
+fn attach_sidebar_drop_target(
+    widget: &impl IsA<gtk::Widget>,
+    sidebar: &Sidebar,
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+    win: &adw::ApplicationWindow,
+) {
+    let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+    let sb = sidebar.clone();
+    let st = state.clone();
+    let r = refresh.clone();
+    let w = win.clone();
+    drop.connect_drop(move |_, value, _, _| {
+        let Some(list) = value.get::<gdk::FileList>().ok() else {
+            return false;
+        };
+        let mut handled = false;
+        let mut added = false;
+        {
+            let mut s = st.borrow_mut();
+            for file in list.files() {
+                if !is_directory_file(&file) {
+                    continue;
+                }
+                handled = true;
+                let entry = pinned_entry_text(&file);
+                if entry.is_empty() || s.pinned.iter().any(|e| e == &entry) {
+                    continue;
+                }
+                s.pinned.push(entry);
+                added = true;
+            }
+            if added {
+                save_pinned_locations(&s.pinned);
+            }
+        }
+        if added {
+            populate_sidebar(&sb, &st, &r, &w);
+        }
+        handled
+    });
+    widget.add_controller(drop);
 }
 
 fn attach_drop_target(
@@ -4276,6 +4433,23 @@ mod tests {
         assert!(!is_external_volume_uri("file:///run/media/ana/USB"));
         assert!(!is_external_volume_uri("smb://nas/public"));
         assert!(!is_external_volume_uri("/run/media/ana/USB"));
+    }
+
+    #[test]
+    fn pinned_entries() {
+        assert_eq!(pinned_label("/home/ana/Proyectos"), "Proyectos");
+        assert_eq!(pinned_label("smb://nas/public/"), "nas/public");
+        assert_eq!(pinned_label("/"), "/");
+        assert_eq!(
+            pinned_entry_from_path(Path::new("/home/ana/Proyectos")),
+            "/home/ana/Proyectos"
+        );
+        assert_eq!(
+            pinned_entry_from_path(Path::new(
+                "/run/user/1000/gvfs/smb-share:server=192.168.100.26,share=almacen"
+            )),
+            "smb://192.168.100.26/almacen"
+        );
     }
 
     #[test]
