@@ -8,10 +8,10 @@ Asegurar que el repositorio está limpio y sincronizado en main:
     Reasignar la etiqueta de versión estable:
     Bash
 
-    git tag -d estable                # Borra el tag local viejo
-    git tag estable                   # Apunta el tag a tu último commit en main
-    git push origin :refs/tags/estable # Elimina el tag remoto anterior
-    git push origin --tags            # Sube el nuevo tag 'estable' a GitHub
+    git tag -d stable                 # Borra el tag local viejo
+    git tag stable                    # Apunta el tag a tu último commit en main
+    git push origin :refs/tags/stable # Elimina el tag remoto anterior
+    git push origin --tags            # Sube el nuevo tag 'stable' a GitHub
 
 Resumen visual de tu flujo de trabajo
 
@@ -19,8 +19,8 @@ Resumen visual de tu flujo de trabajo
 
     git push origin main: Sube tus commits al repositorio remoto en GitHub.
 
-    git tag -d / git tag: Mueve el indicador o bandera estable exactamente al commit que acaba de pasar las pruebas.
+    git tag -d / git tag: Mueve el indicador o bandera `stable` exactamente al commit que acaba de pasar las pruebas.
 
-    git push origin --tags: Notifica a GitHub (o a tus scripts de automatización/deploy) que ese commit específico es ahora la versión estable.
+    git push origin --tags: Notifica a GitHub (o a tus scripts de automatización/deploy) que ese commit específico es ahora la versión `stable`.
 
-De esta forma, cualquier pipeline o usuario que clone o descargue el tag estable siempre obtendrá la versión probada más reciente de nanuk.
+De esta forma, cualquier pipeline o usuario que clone o descargue el tag `stable` siempre obtendrá la versión probada más reciente de nanuk.

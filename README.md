@@ -76,7 +76,7 @@ hace falta reiniciar o cerrar sesión.
 | Instalar sin acordarme de comandos | `nanuk menu`, `SUPER+SHIFT+I` o el copo de la barra: buscar/quitar paquetes, tema, fondo, actualizar |
 | Quitar varios paquetes a la vez    | `nanuk menu` → *Quitar paquetes*: todos los instalados, `Espacio` marca |
 | Saber si hay versión nueva de Nanuk | el icono 󰓦 de la barra (sale solo) o `nanuk check` |
-| Seguir lo último (`main`) en vez de `estable` | `echo main > ~/.config/nanuk/user/channel` (bórralo para volver) |
+| Seguir lo último (`main`) en vez de `stable` | `echo main > ~/.config/nanuk/user/channel` (bórralo para volver) |
 | Ver una imagen, PDF o documento sin abrirlo | Nanuk Files: selecciónalo y pulsa `Espacio` (o menú → *Vista previa*) |
 | Conectar una USB o un dispositivo MTP | Nanuk Files: aparece en la barra lateral (*Dispositivos*) en cuanto se conecta; clic para abrir, clic derecho → *Desmontar* |
 | Fijar una carpeta en la barra lateral | Nanuk Files: arrástrala a la barra lateral (sección *Anclados*); clic derecho → *Quitar de anclados* |

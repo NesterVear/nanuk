@@ -575,6 +575,8 @@ struct Ui {
     back: gtk::Button,
     fwd: gtk::Button,
     stack: gtk::Stack,
+    list_scroll: gtk::ScrolledWindow,
+    grid_scroll: gtk::ScrolledWindow,
     list_view: gtk::ListView,
     grid_view: gtk::GridView,
     btn_view: gtk::Button,
@@ -1465,14 +1467,10 @@ fn build_ui(app: &adw::Application) {
     let stack = gtk::Stack::new();
     stack.set_hexpand(true);
     stack.set_vexpand(true);
-    stack.add_named(
-        &gtk::ScrolledWindow::builder().child(&list_view).build(),
-        Some("list"),
-    );
-    stack.add_named(
-        &gtk::ScrolledWindow::builder().child(&grid_view).build(),
-        Some("grid"),
-    );
+    let list_scroll = gtk::ScrolledWindow::builder().child(&list_view).build();
+    let grid_scroll = gtk::ScrolledWindow::builder().child(&grid_view).build();
+    stack.add_named(&list_scroll, Some("list"));
+    stack.add_named(&grid_scroll, Some("grid"));
     stack.set_visible_child_name(if cfg.grid_mode { "grid" } else { "list" });
 
     let status = gtk::Label::builder()
@@ -1565,6 +1563,8 @@ fn build_ui(app: &adw::Application) {
         back: btn_back.clone(),
         fwd: btn_fwd.clone(),
         stack: stack.clone(),
+        list_scroll: list_scroll.clone(),
+        grid_scroll: grid_scroll.clone(),
         list_view: list_view.clone(),
         grid_view: grid_view.clone(),
         btn_view: btn_view.clone(),
@@ -1577,15 +1577,40 @@ fn build_ui(app: &adw::Application) {
 
     let refresh_holder: Rc<RefCell<Option<std::rc::Weak<dyn Fn()>>>> =
         Rc::new(RefCell::new(None));
+
+    let bg_pending = Rc::new(Cell::new(false));
+    let bg_refresh: Rc<dyn Fn()> = {
+        let st = state.clone();
+        let ui_c = ui.clone();
+        let win_c = window.clone();
+        let pending = bg_pending.clone();
+        Rc::new(move || {
+            if pending.get() {
+                return;
+            }
+            pending.set(true);
+            let st2 = st.clone();
+            let ui2 = ui_c.clone();
+            let win2 = win_c.clone();
+            let pending2 = pending.clone();
+            glib::timeout_add_local(std::time::Duration::from_millis(350), move || {
+                pending2.set(false);
+                refresh_dir(&st2, &ui2, &win2, false);
+                glib::ControlFlow::Break
+            });
+        })
+    };
+
     let refresh: Rc<dyn Fn()> = {
         let st = state.clone();
         let ui = ui.clone();
         let win = window.clone();
         let holder = refresh_holder.clone();
+        let bg = bg_refresh.clone();
         Rc::new(move || {
-            refresh_dir(&st, &ui, &win);
+            refresh_dir(&st, &ui, &win, true);
             if let Some(w) = holder.borrow().as_ref().and_then(|w| w.upgrade()) {
-                ensure_monitor(&st, &w);
+                ensure_monitor(&st, &w, &bg);
             }
         })
     };
@@ -1937,7 +1962,34 @@ fn build_ui(app: &adw::Application) {
     window.present();
 }
 
-fn ensure_monitor(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirSig {
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+fn dir_sig(file: &gio::File) -> Option<DirSig> {
+    use std::os::unix::fs::MetadataExt;
+    let p = file.path()?;
+    if p.to_string_lossy().contains("/gvfs/") {
+        return None;
+    }
+    let m = std::fs::metadata(&p).ok()?;
+    Some(DirSig {
+        mtime: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+        ctime: m.ctime(),
+        ctime_nsec: m.ctime_nsec(),
+    })
+}
+
+fn ensure_monitor(
+    state: &Rc<RefCell<State>>,
+    refresh: &Rc<dyn Fn()>,
+    bg_refresh: &Rc<dyn Fn()>,
+) {
     let current = state.borrow().current.clone();
     let uri = current.uri().to_string();
     if matches!(&state.borrow().monitor, Some((u, _)) if u == &uri) {
@@ -1946,12 +1998,29 @@ fn ensure_monitor(state: &Rc<RefCell<State>>, refresh: &Rc<dyn Fn()>) {
     let monitor = current
         .monitor_directory(gio::FileMonitorFlags::NONE, None::<&gio::Cancellable>)
         .ok();
+    let sig_cell = Rc::new(Cell::new(dir_sig(&current)));
     let mut s = state.borrow_mut();
     s.monitor = monitor.map(|m| {
         let weak = Rc::downgrade(refresh);
-        m.connect_changed(move |_, _, _, _| {
-            if let Some(r) = weak.upgrade() {
-                r();
+        let bg = bg_refresh.clone();
+        let cur = current.clone();
+        m.connect_changed(move |_, _, _, event| {
+            if weak.upgrade().is_none() {
+                return;
+            }
+            use gio::FileMonitorEvent as Ev;
+            let structural = matches!(
+                event,
+                Ev::Created | Ev::Deleted | Ev::Moved | Ev::Renamed | Ev::MovedIn | Ev::MovedOut
+            );
+            let new_sig = dir_sig(&cur);
+            let sig_changed = match (sig_cell.get(), new_sig) {
+                (Some(a), Some(b)) => a != b,
+                _ => true,
+            };
+            sig_cell.set(new_sig);
+            if structural || sig_changed {
+                bg();
             }
         });
         (uri, m)
@@ -2300,7 +2369,12 @@ fn filtered_sorted(s: &State) -> Vec<CachedEntry> {
     v
 }
 
-fn refresh_dir(state: &Rc<RefCell<State>>, ui: &Ui, win: &adw::ApplicationWindow) {
+fn refresh_dir(
+    state: &Rc<RefCell<State>>,
+    ui: &Ui,
+    win: &adw::ApplicationWindow,
+    show_loading: bool,
+) {
     let dir = state.borrow().current.clone();
     let display = file_display(&dir);
     ui.path_entry.set_text(&display);
@@ -2324,7 +2398,9 @@ fn refresh_dir(state: &Rc<RefCell<State>>, ui: &Ui, win: &adw::ApplicationWindow
         s.list_cancel = Some(cancel.clone());
         s.nav_gen
     };
-    ui.status.set_text(&format!("Cargando {display}…"));
+    if show_loading {
+        ui.status.set_text(&format!("Cargando {display}…"));
+    }
     let st = state.clone();
     let ui_c = ui.clone();
     let win_c = win.clone();
@@ -2374,6 +2450,12 @@ fn refresh_dir(state: &Rc<RefCell<State>>, ui: &Ui, win: &adw::ApplicationWindow
                     let s = st.borrow();
                     filtered_sorted(&s)
                 };
+                let scroll = if ui_c.stack.visible_child_name().as_deref() == Some("list") {
+                    ui_c.list_scroll.vadjustment()
+                } else {
+                    ui_c.grid_scroll.vadjustment()
+                };
+                let saved_scroll = if show_loading { 0.0 } else { scroll.value() };
                 ui_c.store.remove_all();
                 ui_c.selection.unselect_all();
                 let mut sel_indices = Vec::new();
@@ -2386,6 +2468,7 @@ fn refresh_dir(state: &Rc<RefCell<State>>, ui: &Ui, win: &adw::ApplicationWindow
                 for idx in sel_indices {
                     ui_c.selection.select_item(idx, false);
                 }
+                scroll.set_value(saved_scroll);
                 let ndir = vis.iter().filter(|c| c.item.is_dir()).count();
                 ui_c.status.set_text(&format!(
                     "{}  ·  {} carpetas, {} archivos",

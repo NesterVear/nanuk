@@ -18,9 +18,11 @@ set -euo pipefail
 #   NANUK_REPO=/ruta/a/mi/repo bash boot.sh
 REPO="${NANUK_REPO:-https://github.com/nestervear/nanuk.git}"
 NANUK_DIR="$HOME/.local/share/nanuk"
-# Canal: la etiqueta "estable" se mueve cuando una versión ya está probada, así
+# Canal: la etiqueta "stable" se mueve cuando una versión ya está probada, así
 # que se instala esa y no el último commit. NANUK_CHANNEL=main para lo último.
-CHANNEL="${NANUK_CHANNEL:-estable}"
+# "estable" era el nombre viejo de la etiqueta: se acepta como alias.
+CHANNEL="${NANUK_CHANNEL:-stable}"
+[[ "$CHANNEL" == estable ]] && CHANNEL=stable
 
 echo "🐻‍❄️  Nanuk — instalación"
 echo "    repo:    $REPO"

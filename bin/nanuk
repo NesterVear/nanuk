@@ -46,18 +46,21 @@ ensure_list() { mkdir -p "$(dirname "$LIST")"; touch "$LIST"; }
 AUR="$(command -v yay || command -v paru || true)"
 
 # ── Canal de actualizaciones ───────────────────────────────────────
-# `nanuk update` y la rueda de la barra siguen la ETIQUETA "estable" del repo,
+# `nanuk update` y la rueda de la barra siguen la ETIQUETA "stable" del repo,
 # no el último commit. Quien mantiene Nanuk la mueve cuando una versión ya está
-# probada:   git tag -f estable && git push -f origin estable
+# probada:   git tag -f stable && git push -f origin stable
 # Los commits de en medio no le llegan a nadie. Para seguir otra etiqueta o una
 # rama (main = lo último, para probar): echo main > ~/.config/nanuk/user/channel
 # (o NANUK_CHANNEL=main). Si el canal aún no existe en el repo, se sigue main.
+# "estable" era el nombre viejo de la etiqueta: se acepta como alias de "stable".
 nanuk_channel() {
   local ch="${NANUK_CHANNEL:-}"
   if [[ -z "$ch" && -f "$NANUK_CFG/user/channel" ]]; then
     ch="$(head -n 1 "$NANUK_CFG/user/channel" | tr -d '[:space:]')"
   fi
-  echo "${ch:-estable}"
+  ch="${ch:-stable}"
+  [[ "$ch" == estable ]] && ch=stable
+  echo "$ch"
 }
 
 # Commit al que apunta un canal en el repo local, tras un fetch (vacío si no existe).

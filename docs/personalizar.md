@@ -154,7 +154,7 @@ red no muestra nada.
 ### El icono de actualizaciones (barra)
 
 Junto al clima aparece el icono de actualizar (󰓦) **solo cuando hay una versión
-nueva de Nanuk** (se movió la bandera `estable` del repo). Las actualizaciones
+nueva de Nanuk** (se movió la bandera `stable` del repo). Las actualizaciones
 del sistema, del AUR o de flatpak **no** lo encienden: se aplican igual cuando
 actualizas, porque `nanuk update` hace un `pacman -Syu` completo. Pasa el ratón
 por encima para ver qué cambia; clic → una terminal flotante lo muestra y
@@ -164,12 +164,12 @@ por encendido, una hora después de arrancar**, y otra vez si no apagas en más 
 desde la terminal, al momento: `nanuk check` (mira la versión de Nanuk y, de
 paso, te avisa de cuántas actualizaciones tiene el sistema; no cambia nada).
 
-Nanuk sigue la etiqueta `estable` del repo, no cada commit. Para seguir lo
-último (`main`), o volver a `estable`:
+Nanuk sigue la etiqueta `stable` del repo, no cada commit. Para seguir lo
+último (`main`), o volver a `stable`:
 
 ```bash
 echo main > ~/.config/nanuk/user/channel     # lo último
-rm ~/.config/nanuk/user/channel              # estable (por defecto)
+rm ~/.config/nanuk/user/channel              # stable (por defecto)
 ```
 
 Por debajo llama a los mismos `nanuk install`, `nanuk remove`, `nanuk theme`…
@@ -344,7 +344,7 @@ queda en `~/.local/state/nanuk/swaybg.log`.
 | `~/.local/share/icons/Nanuk/`         | Sí, se regenera (tema de iconos monocromo)    |
 | gsettings (modo oscuro, iconos, fuente) | Sí, se reaplican                            |
 | Paquetes                              | Solo se instalan los que Nanuk **añadió** a sus listas desde la última vez; los que ya no usa se avisan, no se borran |
-| `~/.local/share/nanuk` (el repo)      | Pasa a la versión `estable` (o la de `user/channel`); si lo editaste, tus cambios quedan en `git stash` |
+| `~/.local/share/nanuk` (el repo)      | Pasa a la versión `stable` (o la de `user/channel`); si lo editaste, tus cambios quedan en `git stash` |
 | Arranque: splash, autologin, PAM/keyring (paso 05) | Solo si cambió en la versión nueva (`install/05-desktop.sh` o el tema Plymouth); no cambia tu navegador ni tu gestor de archivos por defecto |
 | Servicios (paso 04: docker, libvirt…) | No se vuelve a ejecutar                     |
 | Icono de actualizaciones de la barra  | Se vacía (ya no hay nada pendiente)           |
